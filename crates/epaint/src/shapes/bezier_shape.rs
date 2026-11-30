@@ -65,7 +65,7 @@ impl CubicBezierShape {
             let pathshape = PathShape {
                 points,
                 closed: self.closed,
-                fill: self.fill,
+                fill: self.fill.into(),
                 stroke: self.stroke.clone(),
                 convex: true,
             };
@@ -384,7 +384,7 @@ impl QuadraticBezierShape {
         PathShape {
             points,
             closed: self.closed,
-            fill: self.fill,
+            fill: self.fill.into(),
             stroke: self.stroke.clone(),
             convex: true,
         }

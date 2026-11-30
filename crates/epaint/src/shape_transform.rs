@@ -30,8 +30,18 @@ pub fn adjust_colors(
             fill,
             stroke,
             convex: _,
-        })
-        | Shape::QuadraticBezier(QuadraticBezierShape {
+        }) => {
+            match fill {
+                crate::PathFill::Solid(color) => adjust_color(color),
+                crate::PathFill::Linear(gradient) => {
+                    for (_, stop_color) in &mut gradient.stops {
+                        adjust_color(stop_color);
+                    }
+                }
+            }
+            adjust_color_mode(&mut stroke.color, adjust_color);
+        }
+        Shape::QuadraticBezier(QuadraticBezierShape {
             points: _,
             closed: _,
             fill,

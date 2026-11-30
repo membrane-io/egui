@@ -1,5 +1,62 @@
 use crate::*;
 
+/// How a closed [`PathShape`] is filled.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub enum PathFill {
+    /// A single color. [`Color32::TRANSPARENT`] means no fill.
+    Solid(Color32),
+    /// A linear gradient. The tessellator samples it at each fill vertex.
+    ///
+    /// [`LinearGradient::start`] and [`LinearGradient::end`] use the same coordinate space as
+    /// [`PathShape::points`] (egui logical points in paint / layer space).
+    ///
+    /// Two stops are exact on any mesh. Three or more stops clip the fill into one band per stop
+    /// pair so a triangle never crosses a stop.
+    Linear(crate::LinearGradient),
+}
+
+impl Default for PathFill {
+    #[inline]
+    fn default() -> Self {
+        Self::Solid(Color32::TRANSPARENT)
+    }
+}
+
+impl From<Color32> for PathFill {
+    #[inline]
+    fn from(color: Color32) -> Self {
+        Self::Solid(color)
+    }
+}
+
+impl From<crate::LinearGradient> for PathFill {
+    #[inline]
+    fn from(gradient: crate::LinearGradient) -> Self {
+        Self::Linear(gradient)
+    }
+}
+
+impl PathFill {
+    /// Whether this fill paints anything.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        match self {
+            Self::Solid(color) => *color != Color32::TRANSPARENT,
+            Self::Linear(_) => true,
+        }
+    }
+
+    /// A mutable borrow of the linear gradient, when this fill is linear.
+    #[inline]
+    pub fn as_linear_mut(&mut self) -> Option<&mut crate::LinearGradient> {
+        match self {
+            Self::Linear(gradient) => Some(gradient),
+            Self::Solid(_) => None,
+        }
+    }
+}
+
 /// A path which can be stroked and/or filled (if closed).
 ///
 /// If you want a path of varying width, use [`BandShape`] instead.
@@ -10,11 +67,12 @@ pub struct PathShape {
     pub points: Vec<Pos2>,
 
     /// If true, connect the first and last of the points together.
-    /// This is required if `fill != TRANSPARENT`.
+    /// This is required when [`Self::fill`] is active.
     pub closed: bool,
 
-    /// Fill color for closed paths.
-    pub fill: Color32,
+    /// Fill for closed paths. Use [`PathFill::Solid`] or [`PathFill::Linear`].
+    /// A solid [`Color32`] converts with [`From`].
+    pub fill: PathFill,
 
     /// Color and thickness of the line.
     pub stroke: PathStroke,
@@ -36,7 +94,7 @@ impl PathShape {
         Self {
             points,
             closed: false,
-            fill: Default::default(),
+            fill: PathFill::default(),
             stroke: stroke.into(),
             convex: true,
         }
@@ -48,7 +106,7 @@ impl PathShape {
         Self {
             points,
             closed: true,
-            fill: Default::default(),
+            fill: PathFill::default(),
             stroke: stroke.into(),
             convex: true,
         }
@@ -60,7 +118,7 @@ impl PathShape {
     #[inline]
     pub fn convex_polygon(
         points: Vec<Pos2>,
-        fill: impl Into<Color32>,
+        fill: impl Into<PathFill>,
         stroke: impl Into<PathStroke>,
     ) -> Self {
         Self {
@@ -80,7 +138,7 @@ impl PathShape {
     #[inline]
     pub fn polygon(
         points: Vec<Pos2>,
-        fill: impl Into<Color32>,
+        fill: impl Into<PathFill>,
         stroke: impl Into<PathStroke>,
     ) -> Self {
         Self {
@@ -92,10 +150,23 @@ impl PathShape {
         }
     }
 
+    /// Sets a linear gradient fill.
+    #[inline]
+    pub fn with_fill_gradient(mut self, gradient: crate::LinearGradient) -> Self {
+        self.fill = PathFill::Linear(gradient);
+        self
+    }
+
+    /// Whether this path paints a fill (solid or gradient).
+    #[inline]
+    pub fn has_fill(&self) -> bool {
+        self.fill.is_active()
+    }
+
     /// The visual bounding rectangle (includes stroke width)
     #[inline]
     pub fn visual_bounding_rect(&self) -> Rect {
-        if self.fill == Color32::TRANSPARENT && self.stroke.is_empty() {
+        if !self.has_fill() && self.stroke.is_empty() {
             Rect::NOTHING
         } else {
             Rect::from_points(&self.points).expand(self.stroke.width * 0.5)

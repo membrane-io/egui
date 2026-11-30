@@ -42,6 +42,7 @@ pub mod shape_transform;
 mod shapes;
 pub mod stats;
 mod stroke;
+mod linear_gradient;
 pub mod tessellator;
 pub mod text;
 mod texture_atlas;
@@ -53,6 +54,7 @@ mod viewport;
 pub use self::{
     brush::Brush,
     color::ColorMode,
+    linear_gradient::LinearGradient,
     corner_radius::CornerRadius,
     corner_radius_f32::CornerRadiusF32,
     direction::Direction,
@@ -64,8 +66,8 @@ pub use self::{
     shadow::Shadow,
     shapes::{
         BandPoint, BandShape, BorderRectShape, CircleShape, CubicBezierShape, EllipseShape,
-        PaintCallback, PaintCallbackInfo, PathShape, QuadraticBezierShape, RectShape, Shape,
-        SideColors, TextShape,
+        PaintCallback, PaintCallbackInfo, PathFill, PathShape, QuadraticBezierShape, RectShape,
+        Shape, SideColors, TextShape,
     },
     stats::PaintStats,
     stroke::{PathStroke, Stroke, StrokeKind},
