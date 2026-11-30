@@ -12,7 +12,7 @@ use crate::{
 
 use super::{
     BandShape, BorderRectShape, CircleShape, CubicBezierShape, EllipseShape, PaintCallback,
-    PathShape, QuadraticBezierShape, RectShape, TextShape,
+    PathFill, PathShape, QuadraticBezierShape, RectShape, TextShape,
 };
 
 /// A paint primitive such as a circle or a piece of text.
@@ -268,7 +268,7 @@ impl Shape {
     #[inline]
     pub fn convex_polygon(
         points: Vec<Pos2>,
-        fill: impl Into<Color32>,
+        fill: impl Into<PathFill>,
         stroke: impl Into<PathStroke>,
     ) -> Self {
         Self::Path(PathShape::convex_polygon(points, fill, stroke))
@@ -286,7 +286,7 @@ impl Shape {
             .into_iter()
             .map(|point| rect.center() + rotation * (point - rect.center()))
             .collect();
-        Self::convex_polygon(points, fill, Stroke::NONE)
+        Self::convex_polygon(points, fill.into(), Stroke::NONE)
     }
 
     #[inline]
@@ -508,7 +508,7 @@ impl Shape {
                 // Keep the gradient line in the same space as the points. A layer
                 // transform that skips this leaves vertical ramps looking fine after a
                 // horizontal pan, and collapses every other angle to a solid stop.
-                if let Some(gradient) = &mut path_shape.fill_gradient {
+                if let Some(gradient) = path_shape.fill.as_linear_mut() {
                     gradient.start = transform * gradient.start;
                     gradient.end = transform * gradient.end;
                 }

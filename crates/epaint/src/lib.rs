@@ -66,8 +66,8 @@ pub use self::{
     shadow::Shadow,
     shapes::{
         BandPoint, BandShape, BorderRectShape, CircleShape, CubicBezierShape, EllipseShape,
-        PaintCallback, PaintCallbackInfo, PathShape, QuadraticBezierShape, RectShape, Shape,
-        SideColors, TextShape,
+        PaintCallback, PaintCallbackInfo, PathFill, PathShape, QuadraticBezierShape, RectShape,
+        Shape, SideColors, TextShape,
     },
     stats::PaintStats,
     stroke::{PathStroke, Stroke, StrokeKind},

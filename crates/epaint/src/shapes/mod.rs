@@ -16,7 +16,7 @@ pub use self::{
     circle_shape::CircleShape,
     ellipse_shape::EllipseShape,
     paint_callback::{PaintCallback, PaintCallbackInfo},
-    path_shape::PathShape,
+    path_shape::{PathFill, PathShape},
     rect_shape::RectShape,
     shape::Shape,
     text_shape::TextShape,

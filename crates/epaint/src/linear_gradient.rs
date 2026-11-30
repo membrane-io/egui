@@ -5,7 +5,10 @@ use emath::{Pos2, Rect, Vec2, vec2};
 
 /// A linear gradient: colors along the line from [`Self::start`] to [`Self::end`].
 ///
-/// Any angle works: set `start` and `end`, or build the line with [`Self::across_rect`].
+/// `start` and `end` use the same coordinate space as the path points (egui logical points in the
+/// paint / layer space). They are the geometric ends of the ramp (`t = 0` and `t = 1`), not extra
+/// color stops. Any angle works: set `start` and `end`, or build the line with
+/// [`Self::across_rect`].
 ///
 /// Sampling at the mesh vertices is exact for two stops. For three or more stops, the tessellator
 /// clips the fill into one polygon per stop band and paints each band with a two-stop ramp, so a
@@ -13,9 +16,9 @@ use emath::{Pos2, Rect, Vec2, vec2};
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct LinearGradient {
-    /// Position of `t = 0`.
+    /// Position of `t = 0`, in the same space as the path points.
     pub start: Pos2,
-    /// Position of `t = 1`.
+    /// Position of `t = 1`, in the same space as the path points.
     pub end: Pos2,
     /// Color stops. Each `t` is in `0..=1`. The list must be sorted by `t` and must hold at least
     /// two stops.
