@@ -13,8 +13,15 @@ pub struct PathShape {
     /// This is required if `fill != TRANSPARENT`.
     pub closed: bool,
 
-    /// Fill color for closed paths.
+    /// Fill color for closed paths. Ignored when [`Self::fill_gradient`] is set.
     pub fill: Color32,
+
+    /// Optional linear gradient fill. When set, the tessellator samples it at each fill vertex.
+    /// Two stops are exact on any mesh. Three or more stops clip the fill into one band per stop
+    /// pair so a triangle never crosses a stop. Any angle works: set the gradient's `start` and
+    /// `end`, or use [`crate::LinearGradient::across_rect`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fill_gradient: Option<crate::LinearGradient>,
 
     /// Color and thickness of the line.
     pub stroke: PathStroke,
@@ -37,6 +44,7 @@ impl PathShape {
             points,
             closed: false,
             fill: Default::default(),
+            fill_gradient: None,
             stroke: stroke.into(),
             convex: true,
         }
@@ -49,6 +57,7 @@ impl PathShape {
             points,
             closed: true,
             fill: Default::default(),
+            fill_gradient: None,
             stroke: stroke.into(),
             convex: true,
         }
@@ -67,6 +76,7 @@ impl PathShape {
             points,
             closed: true,
             fill: fill.into(),
+            fill_gradient: None,
             stroke: stroke.into(),
             convex: true,
         }
@@ -87,15 +97,29 @@ impl PathShape {
             points,
             closed: true,
             fill: fill.into(),
+            fill_gradient: None,
             stroke: stroke.into(),
             convex: false,
         }
     }
 
+    /// Sets a linear gradient fill. Clears the need for a solid [`Self::fill`] color.
+    #[inline]
+    pub fn with_fill_gradient(mut self, gradient: crate::LinearGradient) -> Self {
+        self.fill_gradient = Some(gradient);
+        self
+    }
+
+    /// Whether this path paints a fill (solid or gradient).
+    #[inline]
+    pub fn has_fill(&self) -> bool {
+        self.fill_gradient.is_some() || self.fill != Color32::TRANSPARENT
+    }
+
     /// The visual bounding rectangle (includes stroke width)
     #[inline]
     pub fn visual_bounding_rect(&self) -> Rect {
-        if self.fill == Color32::TRANSPARENT && self.stroke.is_empty() {
+        if !self.has_fill() && self.stroke.is_empty() {
             Rect::NOTHING
         } else {
             Rect::from_points(&self.points).expand(self.stroke.width * 0.5)

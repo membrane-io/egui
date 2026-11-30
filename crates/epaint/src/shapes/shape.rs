@@ -505,6 +505,13 @@ impl Shape {
                     *p = transform * *p;
                 }
                 path_shape.stroke.width *= transform.scaling;
+                // Keep the gradient line in the same space as the points. A layer
+                // transform that skips this leaves vertical ramps looking fine after a
+                // horizontal pan, and collapses every other angle to a solid stop.
+                if let Some(gradient) = &mut path_shape.fill_gradient {
+                    gradient.start = transform * gradient.start;
+                    gradient.end = transform * gradient.end;
+                }
             }
             Self::Band(band_shape) => band_shape.transform(transform),
             Self::Rect(rect_shape) => {

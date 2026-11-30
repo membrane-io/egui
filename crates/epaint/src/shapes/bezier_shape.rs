@@ -66,6 +66,7 @@ impl CubicBezierShape {
                 points,
                 closed: self.closed,
                 fill: self.fill,
+                fill_gradient: None,
                 stroke: self.stroke.clone(),
                 convex: true,
             };
@@ -385,6 +386,7 @@ impl QuadraticBezierShape {
             points,
             closed: self.closed,
             fill: self.fill,
+            fill_gradient: None,
             stroke: self.stroke.clone(),
             convex: true,
         }

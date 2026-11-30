@@ -28,10 +28,19 @@ pub fn adjust_colors(
             points: _,
             closed: _,
             fill,
+            fill_gradient,
             stroke,
             convex: _,
-        })
-        | Shape::QuadraticBezier(QuadraticBezierShape {
+        }) => {
+            adjust_color(fill);
+            if let Some(gradient) = fill_gradient {
+                for (_, stop_color) in &mut gradient.stops {
+                    adjust_color(stop_color);
+                }
+            }
+            adjust_color_mode(&mut stroke.color, adjust_color);
+        }
+        Shape::QuadraticBezier(QuadraticBezierShape {
             points: _,
             closed: _,
             fill,

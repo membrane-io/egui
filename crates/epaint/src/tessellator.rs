@@ -458,8 +458,8 @@ impl Path {
             // because the feather will both expand and contract the corner along the provided normals
             // to make sure it doesn't grow, and the shrinking will make the inner points cross each other.
             //
-            // A better approach is to shrink the vertices in by half the feather-width here
-            // and then only expand during feathering.
+            // For a concave filled path, [`Tessellator::tessellate_path`] clamps each miter and
+            // feathers expand-only, so ear clipping runs on the path positions.
             //
             // See https://github.com/emilk/egui/issues/1226
             const CUT_OFF_SHARP_CORNERS: bool = false;
@@ -499,7 +499,9 @@ impl Path {
             PathType::Closed,
             stroke,
             fill,
+            None,
             &triangulate_convex_path,
+            false,
             out,
         );
     }
@@ -533,7 +535,9 @@ impl Path {
             feathering,
             &mut self.0,
             color,
+            None,
             &triangulate_convex_path,
+            false,
             out,
         );
     }
@@ -771,6 +775,21 @@ fn cw_signed_area(path: &[PathPoint]) -> f64 {
     }
 }
 
+/// The longest miter that a concave filled path keeps. A right-angle miter has this length.
+/// A longer miter makes the feather inset cross itself at a sharp concave corner.
+const CONCAVE_FILL_MAX_MITER_LENGTH: f32 = std::f32::consts::SQRT_2;
+
+/// Shortens each normal whose length is above `max_length`. Keeps the direction of the normal.
+fn clamp_path_miter_length(path: &mut [PathPoint], max_length: f32) {
+    let max_length_sq = max_length * max_length;
+    for point in path {
+        let length_sq = point.normal.length_sq();
+        if length_sq > max_length_sq && length_sq.is_finite() {
+            point.normal *= max_length / length_sq.sqrt();
+        }
+    }
+}
+
 #[inline]
 fn rotate_band_point(rotation: Rot2, x: f32, y: f32) -> Pos2 {
     (rotation * Vec2::new(x, y)).to_pos2()
@@ -944,7 +963,8 @@ fn ear_clip_triangulate(
         .collect();
 
     let mut ear_found_in_pass = true;
-    while remaining.len() > 2 && ear_found_in_pass {
+    // Stop at 3: a float error can mark every tip of the last triangle as reflex.
+    while remaining.len() > 3 && ear_found_in_pass {
         ear_found_in_pass = false;
         let mut i = 0;
         while i < remaining.len() {
@@ -983,7 +1003,7 @@ fn ear_clip_triangulate(
                 ear_found_in_pass = true;
 
                 let new_m = remaining.len();
-                if new_m < 3 {
+                if new_m <= 3 {
                     break;
                 }
 
@@ -1006,6 +1026,12 @@ fn ear_clip_triangulate(
             }
         }
     }
+
+    if remaining.len() == 3 {
+        out_indices.push(idx_base + remaining[0] as u32 * idx_stride);
+        out_indices.push(idx_base + remaining[1] as u32 * idx_stride);
+        out_indices.push(idx_base + remaining[2] as u32 * idx_stride);
+    }
 }
 
 /// MEMBRANE: ear-clip-triangulate a path that can be concave.
@@ -1019,19 +1045,40 @@ fn triangulate_concave_path(out: &mut Mesh, first_index: u32, stride: u32, num_p
     ear_clip_triangulate(&positions, &mut out.indices, first_index, stride);
 }
 
-/// Tessellate the given convex area into a polygon.
+/// Tessellate the given closed area into a polygon.
 ///
 /// Calling this may reverse the vertices in the path if they are wrong winding order.
 ///
 /// The preferred winding order is clockwise.
+///
+/// When `expand_only_feather` is true, the fill uses the path positions and the anti-alias
+/// fringe expands outward only. Use that for a concave fill: an inset along miters can cross
+/// itself and break ear clipping.
+fn fill_color_at(
+    solid: Color32,
+    gradient: Option<&crate::LinearGradient>,
+    pos: Pos2,
+) -> Color32 {
+    match gradient {
+        Some(gradient) => gradient.sample(pos),
+        None => solid,
+    }
+}
+
+fn path_has_fill(solid: Color32, gradient: Option<&crate::LinearGradient>) -> bool {
+    gradient.is_some() || solid != Color32::TRANSPARENT
+}
+
 fn fill_closed_path(
     feathering: f32,
     path: &mut [PathPoint],
     fill_color: Color32,
+    fill_gradient: Option<&crate::LinearGradient>,
     triangulate: FillTriangulation<'_>,
+    expand_only_feather: bool,
     out: &mut Mesh,
 ) {
-    if fill_color == Color32::TRANSPARENT {
+    if !path_has_fill(fill_color, fill_gradient) {
         return;
     }
 
@@ -1058,12 +1105,19 @@ fn fill_closed_path(
         let mut i0 = n - 1;
         for i1 in 0..n {
             let p1 = &path[i1 as usize];
-            let dm = 0.5 * feathering * p1.normal;
+            let (pos_inner, pos_outer) = if expand_only_feather {
+                // Unit normal: the fringe is one feathering wide, and the fill stays on the path.
+                let dir = p1.normal.normalized();
+                (p1.pos, p1.pos + feathering * dir)
+            } else {
+                let dm = 0.5 * feathering * p1.normal;
+                (p1.pos - dm, p1.pos + dm)
+            };
 
-            let pos_inner = p1.pos - dm;
-            let pos_outer = p1.pos + dm;
-
-            out.colored_vertex(pos_inner, fill_color);
+            out.colored_vertex(
+                pos_inner,
+                fill_color_at(fill_color, fill_gradient, pos_inner),
+            );
             out.colored_vertex(pos_outer, Color32::TRANSPARENT);
             out.add_triangle(idx_inner + i1 * 2, idx_inner + i0 * 2, idx_outer + 2 * i0);
             out.add_triangle(idx_outer + i0 * 2, idx_outer + i1 * 2, idx_inner + 2 * i1);
@@ -1075,8 +1129,9 @@ fn fill_closed_path(
     } else {
         out.reserve_triangles(n as usize);
         let idx = out.vertices.len() as u32;
-        out.vertices
-            .extend(path.iter().map(|p| Vertex::untextured(p.pos, fill_color)));
+        out.vertices.extend(path.iter().map(|p| {
+            Vertex::untextured(p.pos, fill_color_at(fill_color, fill_gradient, p.pos))
+        }));
         triangulate(out, idx, 1, n);
     }
 }
@@ -1179,7 +1234,9 @@ fn stroke_path(
         path_type,
         stroke,
         fill,
+        None,
         &triangulate_convex_path,
+        false,
         out,
     );
 }
@@ -1195,7 +1252,9 @@ fn stroke_and_fill_path(
     path_type: PathType,
     stroke: &PathStroke,
     color_fill: Color32,
+    fill_gradient: Option<&crate::LinearGradient>,
     triangulate: FillTriangulation<'_>,
+    expand_only_feather: bool,
     out: &mut Mesh,
 ) {
     let n = path.len() as u32;
@@ -1206,10 +1265,18 @@ fn stroke_and_fill_path(
 
     if stroke.width == 0.0 {
         // Skip the stroke, just fill.
-        return fill_closed_path(feathering, path, color_fill, triangulate, out);
+        return fill_closed_path(
+            feathering,
+            path,
+            color_fill,
+            fill_gradient,
+            triangulate,
+            expand_only_feather,
+            out,
+        );
     }
 
-    if color_fill != Color32::TRANSPARENT && cw_signed_area(path) < 0.0 {
+    if path_has_fill(color_fill, fill_gradient) && cw_signed_area(path) < 0.0 {
         // Wrong winding order - fix:
         path.reverse();
         for point in &mut *path {
@@ -1234,7 +1301,15 @@ fn stroke_and_fill_path(
         }
 
         // Skip the stroke, just fill.
-        return fill_closed_path(feathering, path, color_fill, triangulate, out);
+        return fill_closed_path(
+            feathering,
+            path,
+            color_fill,
+            fill_gradient,
+            triangulate,
+            expand_only_feather,
+            out,
+        );
     }
 
     let idx = out.vertices.len() as u32;
@@ -1282,7 +1357,7 @@ fn stroke_and_fill_path(
             // then we risk severe aliasing.
             // Instead, we paint the stroke as a triangular ridge, two feather-widths wide,
             // and lessen the opacity of the middle part instead of making it thinner.
-            if color_fill != Color32::TRANSPARENT && stroke.width < feathering {
+            if path_has_fill(color_fill, fill_gradient) && stroke.width < feathering {
                 // If this is filled shape, then we need to also compensate so that the
                 // filled area remains the same as it would have been without the
                 // artificially wide line.
@@ -1311,9 +1386,13 @@ fn stroke_and_fill_path(
                 let p1 = path[i1 as usize];
                 let p = p1.pos;
                 let n = p1.normal;
+                let fill_pos = p - n * feathering;
                 out.colored_vertex(p + n * feathering, color_outer);
                 out.colored_vertex(p, mul_color(get_color(color_middle, p), opacity));
-                out.colored_vertex(p - n * feathering, color_fill);
+                out.colored_vertex(
+                    fill_pos,
+                    fill_color_at(color_fill, fill_gradient, fill_pos),
+                );
 
                 if connect_with_previous {
                     out.add_triangle(idx + 3 * i0 + 0, idx + 3 * i0 + 1, idx + 3 * i1 + 0);
@@ -1326,7 +1405,7 @@ fn stroke_and_fill_path(
                 i0 = i1;
             }
 
-            if color_fill != Color32::TRANSPARENT {
+            if path_has_fill(color_fill, fill_gradient) {
                 out.reserve_triangles(n as usize - 2);
                 triangulate(out, idx + 2, 3, n);
             }
@@ -1356,6 +1435,7 @@ fn stroke_and_fill_path(
                         let p1 = path[i1 as usize];
                         let p = p1.pos;
                         let n = p1.normal;
+                        let fill_pos = p - n * outer_rad;
                         out.colored_vertex(p + n * outer_rad, color_outer);
                         out.colored_vertex(
                             p + n * inner_rad,
@@ -1365,7 +1445,10 @@ fn stroke_and_fill_path(
                             p - n * inner_rad,
                             get_color(color_middle, p - n * inner_rad),
                         );
-                        out.colored_vertex(p - n * outer_rad, color_fill);
+                        out.colored_vertex(
+                            fill_pos,
+                            fill_color_at(color_fill, fill_gradient, fill_pos),
+                        );
 
                         out.add_triangle(idx + 4 * i0 + 0, idx + 4 * i0 + 1, idx + 4 * i1 + 0);
                         out.add_triangle(idx + 4 * i0 + 1, idx + 4 * i1 + 0, idx + 4 * i1 + 1);
@@ -1379,7 +1462,7 @@ fn stroke_and_fill_path(
                         i0 = i1;
                     }
 
-                    if color_fill != Color32::TRANSPARENT {
+                    if path_has_fill(color_fill, fill_gradient) {
                         out.reserve_triangles(n as usize - 2);
                         triangulate(out, idx + 3, 4, n);
                     }
@@ -1539,7 +1622,7 @@ fn stroke_and_fill_path(
             }
         }
 
-        if color_fill != Color32::TRANSPARENT {
+        if path_has_fill(color_fill, fill_gradient) {
             // We Need to create new vertices, because the ones we used for the stroke
             // has the wrong color.
 
@@ -1548,7 +1631,15 @@ fn stroke_and_fill_path(
                 point.pos -= 0.5 * stroke.width * point.normal;
             }
             // …then fill:
-            fill_closed_path(feathering, path, color_fill, triangulate, out);
+            fill_closed_path(
+                feathering,
+                path,
+                color_fill,
+                fill_gradient,
+                triangulate,
+                expand_only_feather,
+                out,
+            );
         }
     }
 }
@@ -2043,6 +2134,7 @@ impl Tessellator {
             points,
             closed,
             fill,
+            fill_gradient,
             stroke,
             convex,
         } = path_shape;
@@ -2050,13 +2142,35 @@ impl Tessellator {
         self.scratchpad_path.clear();
 
         if *closed {
+            // MEMBRANE: three or more stops need one clipped polygon per band. A single
+            // triangulation can place a triangle across several stops; vertex colors then
+            // skip the middle stops. Each band uses a two-stop ramp and no feathering on
+            // the shared stop edge (same color on both sides).
+            if let Some(gradient) = fill_gradient.as_ref() {
+                if gradient.needs_band_fill() && path_has_fill(*fill, Some(gradient)) {
+                    self.tessellate_multi_stop_fill(
+                        points, *fill, gradient, stroke, *convex, out,
+                    );
+                    return;
+                }
+            }
+
             self.scratchpad_path.add_line_loop(points);
 
             // MEMBRANE: a concave path needs ear clipping for its fill.
-            let triangulate: FillTriangulation<'_> = if *convex {
-                &triangulate_convex_path
+            // Expand-only feathering keeps the fill on the path, so miters cannot
+            // pull fill vertices across each other at a sharp valley.
+            let has_fill = path_has_fill(*fill, fill_gradient.as_ref());
+            let (triangulate, expand_only_feather): (FillTriangulation<'_>, bool) = if *convex {
+                (&triangulate_convex_path, false)
             } else {
-                &triangulate_concave_path
+                if has_fill {
+                    clamp_path_miter_length(
+                        &mut self.scratchpad_path.0,
+                        CONCAVE_FILL_MAX_MITER_LENGTH,
+                    );
+                }
+                (&triangulate_concave_path, true)
             };
             stroke_and_fill_path(
                 self.feathering,
@@ -2064,13 +2178,14 @@ impl Tessellator {
                 PathType::Closed,
                 stroke,
                 *fill,
+                fill_gradient.as_ref(),
                 triangulate,
+                expand_only_feather,
                 out,
             );
         } else {
-            debug_assert_eq!(
-                *fill,
-                Color32::TRANSPARENT,
+            debug_assert!(
+                !path_has_fill(*fill, fill_gradient.as_ref()),
                 "You asked to fill a path that is not closed. That makes no sense."
             );
 
@@ -2079,6 +2194,73 @@ impl Tessellator {
             self.scratchpad_path
                 .stroke(self.feathering, PathType::Open, stroke, out);
         }
+    }
+
+    /// Fills a closed path that has three or more gradient stops.
+    ///
+    /// Paints the stroke on the full outline, then fills each stop band with a two-stop ramp and
+    /// no feathering (a feather on a shared stop edge would open a seam).
+    fn tessellate_multi_stop_fill(
+        &mut self,
+        points: &[Pos2],
+        fill: Color32,
+        gradient: &crate::LinearGradient,
+        stroke: &PathStroke,
+        convex: bool,
+        out: &mut Mesh,
+    ) {
+        // Stroke the original outline without a fill.
+        if stroke.width > 0.0 && stroke.color != ColorMode::TRANSPARENT {
+            self.scratchpad_path.clear();
+            self.scratchpad_path.add_line_loop(points);
+            if !convex {
+                clamp_path_miter_length(
+                    &mut self.scratchpad_path.0,
+                    CONCAVE_FILL_MAX_MITER_LENGTH,
+                );
+            }
+            let (triangulate, expand_only): (FillTriangulation<'_>, bool) = if convex {
+                (&triangulate_convex_path, false)
+            } else {
+                (&triangulate_concave_path, true)
+            };
+            stroke_and_fill_path(
+                self.feathering,
+                &mut self.scratchpad_path.0,
+                PathType::Closed,
+                stroke,
+                Color32::TRANSPARENT,
+                None,
+                triangulate,
+                expand_only,
+                out,
+            );
+        }
+
+        let bands = gradient.fill_bands(points);
+        let saved_feathering = self.feathering;
+        self.feathering = 0.0;
+        for (band_points, band_gradient) in &bands {
+            self.scratchpad_path.clear();
+            self.scratchpad_path.add_line_loop(band_points);
+            // A clipped band can be concave even when the source path is convex.
+            clamp_path_miter_length(
+                &mut self.scratchpad_path.0,
+                CONCAVE_FILL_MAX_MITER_LENGTH,
+            );
+            stroke_and_fill_path(
+                self.feathering,
+                &mut self.scratchpad_path.0,
+                PathType::Closed,
+                &PathStroke::NONE,
+                fill,
+                Some(band_gradient),
+                &triangulate_concave_path,
+                true,
+                out,
+            );
+        }
+        self.feathering = saved_feathering;
     }
 
     /// Tessellate a single [`BandShape`] into a [`Mesh`].
@@ -2149,6 +2331,7 @@ impl Tessellator {
                 PathType::Closed,
                 &stroke,
                 *fill,
+                None,
                 &|out: &mut Mesh, first_index, stride, num_points| {
                     triangulate_band_outline(
                         run,
@@ -2159,6 +2342,7 @@ impl Tessellator {
                         num_points,
                     );
                 },
+                false,
                 out,
             );
         }
@@ -3142,5 +3326,271 @@ fn tessellate_band_stroke_kind() {
     assert_eq!(
         tessellate(StrokeKind::Outside).calc_bounds().y_range(),
         -2.0..=12.0
+    );
+}
+
+#[cfg(test)]
+/// A closed area with sharp valleys, like a line-chart fill. Not self-intersecting.
+fn sharp_valley_area_points() -> Vec<Pos2> {
+    vec![
+        pos2(0.0, 2.0),
+        pos2(2.0, 8.0),
+        pos2(4.0, 2.0),
+        pos2(6.0, 8.0),
+        pos2(8.0, 2.0),
+        pos2(8.0, 10.0),
+        pos2(0.0, 10.0),
+    ]
+}
+
+#[cfg(test)]
+fn tessellate_path_shape(shape: PathShape, feathering: bool) -> Mesh {
+    let options = TessellationOptions {
+        feathering,
+        feathering_size_in_pixels: 1.0,
+        ..Default::default()
+    };
+    let mut mesh = Mesh::default();
+    // pixels_per_point = 1, so feathering size in points is 1.0 when enabled.
+    Tessellator::new(1.0, options, [1, 1], vec![]).tessellate_path(&shape, &mut mesh);
+    mesh
+}
+
+#[cfg(test)]
+fn fill_colored_vertices(mesh: &Mesh, fill: Color32) -> Vec<Pos2> {
+    mesh.vertices
+        .iter()
+        .filter(|v| v.color == fill)
+        .map(|v| v.pos)
+        .collect()
+}
+
+#[cfg(test)]
+fn min_distance_to_points(pos: Pos2, points: &[Pos2]) -> f32 {
+    points
+        .iter()
+        .map(|p| pos.distance(*p))
+        .fold(f32::INFINITY, f32::min)
+}
+
+#[test]
+fn a_feathered_concave_fill_keeps_a_full_ear_clip_at_sharp_valleys() {
+    // Claim: feathering must not drop fill triangles on a sharp concave area path.
+    let points = sharp_valley_area_points();
+    let n = points.len();
+    let fill = Color32::WHITE;
+    let shape = PathShape::polygon(points.clone(), fill, PathStroke::NONE);
+
+    let mesh = tessellate_path_shape(shape, true);
+
+    // Feather fringe: 2 triangles per vertex. Fill: n - 2 triangles.
+    let expected_triangles = 2 * n + (n - 2);
+    assert_eq!(
+        mesh.indices.len() / 3,
+        expected_triangles,
+        "ear clipping must emit every fill triangle; got {} indices",
+        mesh.indices.len()
+    );
+
+    // Expand-only feathering keeps fill vertices on the path.
+    for pos in fill_colored_vertices(&mesh, fill) {
+        let distance = min_distance_to_points(pos, &points);
+        assert!(
+            distance <= 1e-3,
+            "fill vertex {pos:?} is {distance} from the path; expand-only feathering failed"
+        );
+    }
+}
+
+#[test]
+fn a_feathered_concave_fill_survives_a_one_pixel_wide_valley() {
+    // Claim: a valley about as wide as the feather must still fill completely when the chart is small.
+    let points = vec![
+        pos2(0.0, 0.0),
+        pos2(4.0, 0.0),
+        pos2(4.5, 8.0),
+        pos2(5.0, 0.0),
+        pos2(9.0, 0.0),
+        pos2(9.0, 10.0),
+        pos2(0.0, 10.0),
+    ];
+    let n = points.len();
+    let fill = Color32::WHITE;
+    let shape = PathShape::polygon(points, fill, PathStroke::NONE);
+
+    let mesh = tessellate_path_shape(shape, true);
+
+    assert_eq!(
+        mesh.indices.len() / 3,
+        2 * n + (n - 2),
+        "thin valley must not lose fill triangles"
+    );
+}
+
+#[test]
+fn a_concave_fill_without_feathering_still_ear_clips_fully() {
+    let points = sharp_valley_area_points();
+    let n = points.len();
+    let fill = Color32::WHITE;
+    let shape = PathShape::polygon(points, fill, PathStroke::NONE);
+
+    let mesh = tessellate_path_shape(shape, false);
+
+    assert_eq!(mesh.indices.len() / 3, n - 2);
+    assert_eq!(mesh.vertices.len(), n);
+}
+
+#[test]
+fn a_convex_fill_still_uses_long_miters_at_sharp_corners() {
+    // Claim: the miter clamp applies only when convex is false.
+    // An acute tip keeps a long miter, so a fill vertex sits farther than the concave clamp bound.
+    let points = vec![pos2(5.0, 0.0), pos2(6.0, 20.0), pos2(4.0, 20.0)];
+    let fill = Color32::WHITE;
+    let shape = PathShape::convex_polygon(points.clone(), fill, PathStroke::NONE);
+
+    let mesh = tessellate_path_shape(shape, true);
+    let max_inset = 0.5 * CONCAVE_FILL_MAX_MITER_LENGTH + 1e-3;
+    let some_fill_vert_escapes_clamp = fill_colored_vertices(&mesh, fill)
+        .into_iter()
+        .any(|pos| min_distance_to_points(pos, &points) > max_inset);
+    assert!(
+        some_fill_vert_escapes_clamp,
+        "convex tessellation must keep long miters; every fill vertex stayed within {max_inset}"
+    );
+}
+
+#[test]
+fn gradient_fill_verts_differ_for_horizontal_and_vertical() {
+    use crate::LinearGradient;
+
+    let rect = Rect::from_min_max(pos2(120.0, 80.0), pos2(192.0, 152.0));
+    let points = vec![
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
+
+    for (deg, label) in [(0.0_f32, "0deg"), (45.0, "45deg"), (90.0, "90deg"), (225.0, "225deg")] {
+        let g = LinearGradient::across_rect(
+            rect,
+            deg.to_radians(),
+            vec![
+                (0.0, Color32::from_rgb(0x1a, 0x5c, 0x3a)),
+                (1.0, Color32::from_rgb(0x7d, 0xff, 0xb0)),
+            ],
+        );
+        let shape = PathShape {
+            points: points.clone(),
+            closed: true,
+            fill: Color32::WHITE,
+            fill_gradient: Some(g),
+            stroke: PathStroke::NONE,
+            convex: false,
+        };
+        let mesh = tessellate_path_shape(shape, true);
+        let colors: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.color.a() > 200)
+            .map(|v| v.color)
+            .collect();
+        let uniq: std::collections::BTreeSet<_> =
+            colors.iter().map(|c| (c.r(), c.g(), c.b())).collect();
+        assert!(
+            uniq.len() >= 2,
+            "{label}: expected varied opaque verts, got {colors:?}"
+        );
+    }
+}
+
+#[test]
+fn a_multi_stop_rect_keeps_the_middle_stop_color() {
+    // Claim: band clipping keeps a mid stop on a coarse rect (two triangles would wash it out).
+    use crate::LinearGradient;
+
+    let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 20.0));
+    let points = vec![
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
+    let green = Color32::from_rgb(0, 200, 0);
+    let gradient = LinearGradient::across_rect(
+        rect,
+        90.0_f32.to_radians(),
+        vec![
+            (0.0, Color32::RED),
+            (0.5, green),
+            (1.0, Color32::BLUE),
+        ],
+    );
+    let shape = PathShape {
+        points,
+        closed: true,
+        fill: Color32::WHITE,
+        fill_gradient: Some(gradient),
+        stroke: PathStroke::NONE,
+        convex: false,
+    };
+    let mesh = tessellate_path_shape(shape, false);
+    let has_green = mesh.vertices.iter().any(|v| {
+        v.color.a() > 200 && v.color.g() > 150 && v.color.r() < 80 && v.color.b() < 80
+    });
+    assert!(
+        has_green,
+        "expected an opaque green mid-stop vertex, got {:?}",
+        mesh.vertices
+            .iter()
+            .filter(|v| v.color.a() > 200)
+            .map(|v| v.color)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_layer_translate_keeps_a_horizontal_gradient() {
+    // Claim: Shape::transform must move fill_gradient with the path points. A horizontal
+    // pan that skips the gradient collapses every non-vertical ramp to one stop.
+    use crate::{LinearGradient, Shape};
+    use emath::{TSTransform, vec2};
+
+    let rect = Rect::from_min_max(pos2(10.0, 10.0), pos2(90.0, 50.0));
+    let points = vec![
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
+    let gradient = LinearGradient::across_rect(
+        rect,
+        90.0_f32.to_radians(),
+        vec![(0.0, Color32::RED), (1.0, Color32::BLUE)],
+    );
+    let mut shape = Shape::Path(PathShape {
+        points,
+        closed: true,
+        fill: Color32::WHITE,
+        fill_gradient: Some(gradient),
+        stroke: PathStroke::NONE,
+        convex: false,
+    });
+
+    shape.transform(TSTransform::from_translation(vec2(400.0, 0.0)));
+
+    let Shape::Path(path) = &shape else {
+        panic!("expected a path");
+    };
+    let mesh = tessellate_path_shape(path.clone(), true);
+    let opaque: Vec<_> = mesh
+        .vertices
+        .iter()
+        .filter(|v| v.color.a() > 200)
+        .map(|v| v.color)
+        .collect();
+    assert!(
+        opaque.iter().any(|c| c.r() > 200) && opaque.iter().any(|c| c.b() > 200),
+        "after a horizontal pan the fill must still hold both stops, got {opaque:?}"
     );
 }
