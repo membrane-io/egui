@@ -60,7 +60,7 @@ impl PointScale {
 
 /// Temporary storage before line-wrapping.
 #[derive(Clone)]
-struct Paragraph {
+pub(super) struct Paragraph {
     /// Start of the next glyph to be added. In screen-space / physical pixels.
     pub cursor_x_px: f32,
 
@@ -97,8 +97,56 @@ impl Paragraph {
 pub(crate) fn layout(fonts: &mut FontsImpl, pixels_per_point: f32, job: Arc<LayoutJob>) -> Galley {
     profiling::function_scope!();
 
+    let paragraphs = shape_paragraphs(fonts, pixels_per_point, &job);
+    layout_shaped(fonts, pixels_per_point, job, paragraphs, true)
+}
+
+/// MEMBRANE: the shape step of [`layout`].
+///
+/// The result depends only on the fields of `job` that the galley cache puts in its shape key.
+/// A job without rows gets no paragraphs.
+pub(super) fn shape_paragraphs(
+    fonts: &mut FontsImpl,
+    pixels_per_point: f32,
+    job: &LayoutJob,
+) -> Vec<Paragraph> {
+    profiling::function_scope!();
+
     job.debug_sanity_check();
 
+    if job.wrap.max_rows == 0 {
+        return Vec::new();
+    }
+
+    let mut paragraphs = vec![Paragraph::from_section_index(0)];
+    let mut shape_buffer = fonts.take_shape_buffer();
+    for (section_index, section) in job.sections.iter().enumerate() {
+        layout_section(
+            fonts,
+            &mut shape_buffer,
+            pixels_per_point,
+            job,
+            section_index as u32,
+            section,
+            &mut paragraphs,
+        );
+    }
+    fonts.return_shape_buffer(shape_buffer);
+    paragraphs
+}
+
+/// MEMBRANE: the steps of [`layout`] after the shape step.
+///
+/// `paragraphs` must come from [`shape_paragraphs`] for a job with the same shape key as `job`.
+/// When `tessellate` is false, the rows get no mesh. The positions, the sizes and the rect of the
+/// galley do not depend on `tessellate`.
+pub(super) fn layout_shaped(
+    fonts: &mut FontsImpl,
+    pixels_per_point: f32,
+    job: Arc<LayoutJob>,
+    paragraphs: Vec<Paragraph>,
+    tessellate: bool,
+) -> Galley {
     if job.wrap.max_rows == 0 {
         // Early-out: no text
         return Galley {
@@ -115,23 +163,6 @@ pub(crate) fn layout(fonts: &mut FontsImpl, pixels_per_point: f32, job: Arc<Layo
     }
 
     // For most of this we ignore the y coordinate:
-
-    let mut paragraphs = vec![Paragraph::from_section_index(0)];
-    {
-        let mut shape_buffer = fonts.take_shape_buffer();
-        for (section_index, section) in job.sections.iter().enumerate() {
-            layout_section(
-                fonts,
-                &mut shape_buffer,
-                pixels_per_point,
-                &job,
-                section_index as u32,
-                section,
-                &mut paragraphs,
-            );
-        }
-        fonts.return_shape_buffer(shape_buffer);
-    }
 
     let point_scale = PointScale::new(pixels_per_point);
 
@@ -166,7 +197,7 @@ pub(crate) fn layout(fonts: &mut FontsImpl, pixels_per_point: f32, job: Arc<Layo
     }
 
     // Calculate the Y positions and tessellate the text:
-    galley_from_rows(point_scale, job, rows, elided, intrinsic_size)
+    galley_from_rows(point_scale, job, rows, elided, intrinsic_size, tessellate)
 }
 
 /// Shared context for emitting shaped glyphs into a [`Paragraph`].
@@ -1117,6 +1148,7 @@ fn galley_from_rows(
     mut rows: Vec<PlacedRow>,
     elided: bool,
     intrinsic_size: Vec2,
+    tessellate: bool,
 ) -> Galley {
     let mut first_row_min_height = job.first_row_min_height;
     let mut cursor_y = 0.0;
@@ -1170,11 +1202,13 @@ fn galley_from_rows(
         rect |= placed_row.rect();
 
         let row = Arc::make_mut(&mut placed_row.row);
-        row.visuals = tessellate_row(point_scale, &job, &format_summary, &mut scratch, row);
+        if tessellate {
+            row.visuals = tessellate_row(point_scale, &job, &format_summary, &mut scratch, row);
 
-        mesh_bounds |= row.visuals.mesh_bounds.translate(placed_row.pos.to_vec2());
-        num_vertices += row.visuals.mesh.vertices.len();
-        num_indices += row.visuals.mesh.indices.len();
+            mesh_bounds |= row.visuals.mesh_bounds.translate(placed_row.pos.to_vec2());
+            num_vertices += row.visuals.mesh.vertices.len();
+            num_indices += row.visuals.mesh.indices.len();
+        }
 
         row.section_index_at_start = u32::MAX; // No longer in use.
         for glyph in &mut row.glyphs {

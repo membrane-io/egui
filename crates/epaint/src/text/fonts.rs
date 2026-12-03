@@ -4,13 +4,13 @@ use crate::{
     Color32, ColorImage, TextureAtlas,
     text::{
         FontDefinitions, FontFamily, FontId, FontInsert, FontPriority, FontProvider, Galley,
-        GlyphBitmap, GlyphRasterizer, GlyphRasterizerRequest, LayoutJob, RasterizedGlyph,
-        TextOptions, VariationCoords,
+        GlyphBitmap, GlyphRasterizer, GlyphRasterizerRequest, LayoutJob, MeasuredText,
+        RasterizedGlyph, TextOptions, VariationCoords,
         face_store::{FaceStore, FontFaceKey},
         family::{Family, FamilyKey},
         font_face::{FontFace, GlyphInfo, ShapedGlyph},
         font_provider::FontProviders,
-        galley_cache::GalleyCache,
+        galley_cache::{GalleyCache, LayoutPurpose},
         glyph_atlas::{GlyphAllocation, GlyphAtlas, OutlineGlyph, RasterGlyphAllocation},
         styled_metrics::StyledMetrics,
         text_layout::layout,
@@ -429,7 +429,27 @@ impl FontsView<'_> {
             self.pixels_per_point,
             job,
             allow_split_paragraphs,
+            LayoutPurpose::Paint,
         )
+    }
+
+    /// MEMBRANE: the size and the rows of the galley that [`Self::layout_job`] gives for `job`,
+    /// without a mesh.
+    ///
+    /// This function runs the same layout code as [`Self::layout_job`], so the results are equal.
+    /// The cache keeps the shaped text of `job`. A later call of this function or of
+    /// [`Self::layout_job`] with another wrap width or another color then does not shape the
+    /// text again. [`Self::layout_job`] alone does not keep the shaped text.
+    pub fn measure_text(&mut self, job: LayoutJob) -> MeasuredText {
+        *self.used_since_begin_pass = true;
+        let allow_split_paragraphs = true; // The same value as in `layout_job`.
+        MeasuredText::new(self.galley_cache.layout(
+            self.fonts,
+            self.pixels_per_point,
+            job,
+            allow_split_paragraphs,
+            LayoutPurpose::Measure,
+        ))
     }
 
     pub fn num_galleys_in_cache(&self) -> usize {

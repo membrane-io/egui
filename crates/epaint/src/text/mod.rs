@@ -14,6 +14,7 @@ mod galley_cache;
 mod glyph_atlas;
 mod glyph_rasterizer;
 mod index;
+mod measured_text;
 mod styled_metrics;
 mod text_layout;
 mod text_layout_types;
@@ -32,6 +33,7 @@ pub use {
         has_emoji_presentation,
     },
     index::{ByteIndex, ByteRange, ByteRangeExt, CharIndex, CharRange, CharRangeExt},
+    measured_text::MeasuredText,
     text_layout_types::*,
 };
 
