@@ -4,7 +4,9 @@ use emath::OrderedFloat;
 use nohash_hasher::IntMap;
 
 use crate::text::{
-    ByteIndex, Galley, LayoutJob, LayoutSection, fonts::FontsImpl, text_layout::layout,
+    ByteIndex, Galley, LayoutJob, LayoutSection,
+    fonts::FontsImpl,
+    text_layout::{Paragraph, layout_shaped, shape_paragraphs},
 };
 
 /// A laid-out [`Galley`], and what we need to know to evict it.
@@ -20,6 +22,31 @@ struct CachedGalley {
     galley: Arc<Galley>,
 }
 
+/// MEMBRANE: the shaped paragraphs of a job, and what we need to know to evict them.
+struct CachedShape {
+    /// When it was last used
+    last_used: u32,
+
+    paragraphs: Arc<[Paragraph]>,
+}
+
+/// MEMBRANE: the use of the galley that a layout makes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LayoutPurpose {
+    /// The caller paints the galley.
+    ///
+    /// The layout uses a shape from the shape cache, but it adds no shape to that cache.
+    /// The layout adds the galley to the galley cache.
+    Paint,
+
+    /// The caller reads only the size and the rows of the galley.
+    ///
+    /// The layout adds the shape to the shape cache, so that a later layout of the same text at
+    /// another wrap width does not shape the text again. The galley has no mesh, so the layout
+    /// does not add it to the galley cache.
+    Measure,
+}
+
 /// Memoizes [`LayoutJob`] → [`Galley`], so that repeated layout of the same text is cheap.
 ///
 /// Entries not used during a frame are evicted in [`Self::flush_cache`].
@@ -28,6 +55,13 @@ pub(super) struct GalleyCache {
     /// Frame counter used to do garbage collection on the cache
     generation: u32,
     cache: IntMap<u64, CachedGalley>,
+
+    /// MEMBRANE: the shaped paragraphs for each [`shape_hash`].
+    ///
+    /// Only a [`LayoutPurpose::Measure`] layout adds a shape. A text that the application only
+    /// paints thus keeps no second copy of its glyphs. The glyphs contain atlas positions, and
+    /// the shapes are in the same struct as the galleys, so the atlas resets clear both.
+    shapes: IntMap<u64, CachedShape>,
 }
 
 impl GalleyCache {
@@ -37,6 +71,7 @@ impl GalleyCache {
         mut job: LayoutJob,
         pixels_per_point: f32,
         allow_split_paragraphs: bool,
+        purpose: LayoutPurpose,
     ) -> (u64, Arc<Galley>) {
         if job.wrap.max_width.is_finite() {
             // Protect against rounding errors in egui layout code.
@@ -90,8 +125,12 @@ impl GalleyCache {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let job = Arc::new(job);
                 if allow_split_paragraphs && should_cache_each_paragraph_individually(&job) {
-                    let (child_galleys, child_hashes) =
-                        self.layout_each_paragraph_individually(fonts, &job, pixels_per_point);
+                    let (child_galleys, child_hashes) = self.layout_each_paragraph_individually(
+                        fonts,
+                        &job,
+                        pixels_per_point,
+                        purpose,
+                    );
                     debug_assert_eq!(
                         child_hashes.len(),
                         child_galleys.len(),
@@ -99,23 +138,37 @@ impl GalleyCache {
                     );
                     let galley = Arc::new(Galley::concat(job, &child_galleys, pixels_per_point));
 
-                    self.cache.insert(
-                        hash,
-                        CachedGalley {
-                            last_used: self.generation,
-                            children: Some(child_hashes.into()),
-                            galley: Arc::clone(&galley),
-                        },
-                    );
+                    if purpose == LayoutPurpose::Paint {
+                        self.cache.insert(
+                            hash,
+                            CachedGalley {
+                                last_used: self.generation,
+                                children: Some(child_hashes.into()),
+                                galley: Arc::clone(&galley),
+                            },
+                        );
+                    }
                     galley
                 } else {
-                    let galley = layout(fonts, pixels_per_point, job);
+                    let paragraphs = Self::shaped_paragraphs(
+                        &mut self.shapes,
+                        self.generation,
+                        fonts,
+                        pixels_per_point,
+                        &job,
+                        purpose,
+                    );
+                    let tessellate = purpose == LayoutPurpose::Paint;
+                    let galley =
+                        layout_shaped(fonts, pixels_per_point, job, paragraphs, tessellate);
                     let galley = Arc::new(galley);
-                    entry.insert(CachedGalley {
-                        last_used: self.generation,
-                        children: None,
-                        galley: Arc::clone(&galley),
-                    });
+                    if purpose == LayoutPurpose::Paint {
+                        entry.insert(CachedGalley {
+                            last_used: self.generation,
+                            children: None,
+                            galley: Arc::clone(&galley),
+                        });
+                    }
                     galley
                 }
             }
@@ -124,15 +177,57 @@ impl GalleyCache {
         (hash, galley)
     }
 
+    /// MEMBRANE: the shaped paragraphs of `job`.
+    ///
+    /// The function uses the cached shape if there is one. Only a [`LayoutPurpose::Measure`]
+    /// layout adds a new shape to the cache. The galley cache holds a borrow of its own map when
+    /// it calls this function, so the function takes the map of the shapes and not `self`.
+    fn shaped_paragraphs(
+        shapes: &mut IntMap<u64, CachedShape>,
+        generation: u32,
+        fonts: &mut FontsImpl,
+        pixels_per_point: f32,
+        job: &LayoutJob,
+        purpose: LayoutPurpose,
+    ) -> Vec<Paragraph> {
+        if job.wrap.max_rows == 0 || (purpose == LayoutPurpose::Paint && shapes.is_empty()) {
+            return shape_paragraphs(fonts, pixels_per_point, job);
+        }
+        match shapes.entry(shape_hash(job, pixels_per_point)) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let cached = entry.into_mut();
+                cached.last_used = generation;
+                cached.paragraphs.to_vec()
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let paragraphs = shape_paragraphs(fonts, pixels_per_point, job);
+                if purpose == LayoutPurpose::Measure {
+                    entry.insert(CachedShape {
+                        last_used: generation,
+                        paragraphs: paragraphs.as_slice().into(),
+                    });
+                }
+                paragraphs
+            }
+        }
+    }
+
     pub(super) fn layout(
         &mut self,
         fonts: &mut FontsImpl,
         pixels_per_point: f32,
         job: LayoutJob,
         allow_split_paragraphs: bool,
+        purpose: LayoutPurpose,
     ) -> Arc<Galley> {
-        self.layout_internal(fonts, job, pixels_per_point, allow_split_paragraphs)
-            .1
+        self.layout_internal(
+            fonts,
+            job,
+            pixels_per_point,
+            allow_split_paragraphs,
+            purpose,
+        )
+        .1
     }
 
     /// Split on `\n` and lay out (and cache) each paragraph individually.
@@ -141,6 +236,7 @@ impl GalleyCache {
         fonts: &mut FontsImpl,
         job: &LayoutJob,
         pixels_per_point: f32,
+        purpose: LayoutPurpose,
     ) -> (Vec<Arc<Galley>>, Vec<u64>) {
         profiling::function_scope!();
 
@@ -224,7 +320,7 @@ impl GalleyCache {
 
             // TODO(emilk): we could lay out each paragraph in parallel to get a nice speedup on multicore machines.
             let (hash, galley) =
-                self.layout_internal(fonts, paragraph_job, pixels_per_point, false);
+                self.layout_internal(fonts, paragraph_job, pixels_per_point, false, purpose);
             child_hashes.push(hash);
 
             // This will prevent us from invalidating cache entries unnecessarily:
@@ -254,8 +350,81 @@ impl GalleyCache {
         self.cache.retain(|_key, cached| {
             cached.last_used == current_generation // only keep those that were used this frame
         });
+        self.shapes
+            .retain(|_key, cached| cached.last_used == current_generation);
         self.generation = self.generation.wrapping_add(1);
     }
+}
+
+/// MEMBRANE: the cache key of the shaped paragraphs of `job`.
+///
+/// The key contains only the fields that the shape step reads. The wrap settings, the alignment
+/// and the colors are not in the key, so one shape serves all the wrap widths and all the colors.
+/// The cache compares only this hash and not the jobs, the same as the galley cache does.
+fn shape_hash(job: &LayoutJob, pixels_per_point: f32) -> u64 {
+    struct ShapeKey<'a> {
+        job: &'a LayoutJob,
+        pixels_per_point: f32,
+    }
+
+    impl core::hash::Hash for ShapeKey<'_> {
+        fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+            // The destructure gives a compile error when a new field is added. Then decide if the
+            // shape step reads the new field.
+            let LayoutJob {
+                text,
+                sections,
+                wrap: _,
+                first_row_min_height: _,
+                break_on_newline,
+                halign: _,
+                justify: _,
+                round_output_to_gui: _,
+                keep_trailing_whitespace: _,
+            } = self.job;
+            text.hash(state);
+            break_on_newline.hash(state);
+            sections.len().hash(state);
+            for section in sections {
+                let LayoutSection {
+                    leading_space,
+                    wrap_indent,
+                    byte_range,
+                    format,
+                } = section;
+                OrderedFloat(*leading_space).hash(state);
+                OrderedFloat(*wrap_indent).hash(state);
+                byte_range.hash(state);
+                let crate::text::TextFormat {
+                    font_id,
+                    extra_letter_spacing,
+                    line_height,
+                    color: _,
+                    background: _,
+                    expand_bg: _,
+                    background_margin,
+                    background_corner_radius: _,
+                    background_stroke: _,
+                    coords,
+                    italics: _,
+                    underline: _,
+                    strikethrough: _,
+                    valign: _,
+                } = format;
+                font_id.hash(state);
+                OrderedFloat(*extra_letter_spacing).hash(state);
+                line_height.map(OrderedFloat).hash(state);
+                background_margin.hash(state);
+                coords.hash(state);
+            }
+            OrderedFloat(self.pixels_per_point).hash(state);
+        }
+    }
+
+    crate::util::hash(ShapeKey {
+        job,
+        pixels_per_point,
+    })
 }
 
 /// If true, lay out and cache each paragraph (sections separated by newlines) individually.
@@ -272,7 +441,9 @@ fn should_cache_each_paragraph_individually(job: &LayoutJob) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::{FontDefinitions, FontFamily, FontId, TextOptions, TextWrapping};
+    use crate::text::{
+        FontDefinitions, FontFamily, FontId, TextOptions, TextWrapping, text_layout::layout,
+    };
     use crate::{Stroke, text::TextFormat};
     use ecolor::Color32;
     use emath::Align;
@@ -388,6 +559,7 @@ mod tests {
                             pixels_per_point,
                             job.clone(),
                             false,
+                            LayoutPurpose::Paint,
                         );
 
                         let split = GalleyCache::default().layout(
@@ -395,6 +567,7 @@ mod tests {
                             pixels_per_point,
                             job.clone(),
                             true,
+                            LayoutPurpose::Paint,
                         );
 
                         for (i, row) in whole.rows.iter().enumerate() {
@@ -476,5 +649,265 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// MEMBRANE: more jobs for the tests of the shape cache, in addition to [`jobs`].
+    fn shape_cache_jobs() -> Vec<LayoutJob> {
+        let font = FontId::new(14.0, FontFamily::Proportional);
+        let mut jobs = jobs();
+        jobs.push(LayoutJob::simple(
+            "One line of text".to_owned(),
+            font.clone(),
+            Color32::WHITE,
+            f32::INFINITY,
+        ));
+        jobs.push(LayoutJob::simple(
+            "A text with many words that wraps onto more than one row at a small width".to_owned(),
+            font.clone(),
+            Color32::WHITE,
+            f32::INFINITY,
+        ));
+        jobs.push(LayoutJob::simple(
+            "First paragraph with words\nSecond paragraph\n\nFourth paragraph, the last one\n"
+                .to_owned(),
+            font.clone(),
+            Color32::WHITE,
+            f32::INFINITY,
+        ));
+        jobs.push({
+            let mut job = LayoutJob::default();
+            job.append(
+                "A first section with a leading space and a wrap indent, ",
+                12.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    line_height: Some(22.0),
+                    ..Default::default()
+                },
+            );
+            job.sections[0].wrap_indent = 8.0;
+            job.append(
+                "a second section with letter spacing, ",
+                0.0,
+                TextFormat {
+                    font_id: FontId::new(11.0, FontFamily::Monospace),
+                    extra_letter_spacing: 1.5,
+                    background: Color32::BLUE,
+                    ..Default::default()
+                },
+            );
+            job.append(
+                "and a third section.",
+                0.0,
+                TextFormat {
+                    font_id: FontId::new(18.0, FontFamily::Proportional),
+                    valign: Align::Center,
+                    ..Default::default()
+                },
+            );
+            job.first_row_min_height = 30.0;
+            job
+        });
+        jobs
+    }
+
+    /// MEMBRANE: the variants of the wrap settings and the alignment for each job.
+    fn job_variants(base_job: &LayoutJob) -> Vec<LayoutJob> {
+        let max_widths = [f32::INFINITY, 200.0, 133.3, 80.0, 40.5, 13.0, 1.0, 0.0];
+        let mut variants = Vec::new();
+        for max_width in max_widths {
+            for (max_rows, break_anywhere) in [(usize::MAX, false), (2, false), (1, true)] {
+                for (halign, justify) in [
+                    (Align::Min, false),
+                    (Align::Center, false),
+                    (Align::Max, false),
+                    (Align::Min, true),
+                ] {
+                    let mut job = base_job.clone();
+                    job.wrap.max_width = max_width;
+                    job.wrap.max_rows = max_rows;
+                    job.wrap.break_anywhere = break_anywhere;
+                    job.halign = halign;
+                    job.justify = justify;
+                    variants.push(job);
+                }
+            }
+        }
+        variants
+    }
+
+    /// MEMBRANE: the parts of a galley that do not depend on the mesh are equal.
+    fn assert_equal_without_mesh(measured: &Galley, painted: &Galley, job: &LayoutJob) {
+        let context = format!(
+            "text: {:?}, max_width: {}, max_rows: {}, halign: {:?}, justify: {}",
+            job.text, job.wrap.max_width, job.wrap.max_rows, job.halign, job.justify
+        );
+        assert_eq!(measured.rect, painted.rect, "{context}");
+        assert_eq!(measured.size(), painted.size(), "{context}");
+        assert_eq!(measured.intrinsic_size, painted.intrinsic_size, "{context}");
+        assert_eq!(measured.elided, painted.elided, "{context}");
+        assert_eq!(measured.rows.len(), painted.rows.len(), "{context}");
+        for (measured_row, painted_row) in measured.rows.iter().zip(&painted.rows) {
+            assert_eq!(measured_row.pos, painted_row.pos, "{context}");
+            assert_eq!(
+                measured_row.ends_with_newline, painted_row.ends_with_newline,
+                "{context}"
+            );
+            assert_eq!(measured_row.row.size, painted_row.row.size, "{context}");
+            // The tessellation sets `first_vertex`, so a measured glyph has 0.
+            let without_mesh = |glyphs: &[crate::text::Glyph]| {
+                glyphs
+                    .iter()
+                    .map(|glyph| crate::text::Glyph {
+                        first_vertex: 0,
+                        ..*glyph
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                without_mesh(&measured_row.row.glyphs),
+                without_mesh(&painted_row.row.glyphs),
+                "{context}"
+            );
+            assert_eq!(
+                measured_row.row.section_index_at_start, painted_row.row.section_index_at_start,
+                "{context}"
+            );
+        }
+    }
+
+    /// MEMBRANE: a measurement gives the same rect and rows as the paint of the same job. A paint
+    /// that uses the shape of a measurement gives the same galley as a paint without a cache.
+    #[test]
+    fn measure_and_paint_give_equal_galleys() {
+        for pixels_per_point in [1.0, 1.5, 2.0] {
+            let mut fonts = FontsImpl::new(TextOptions::default(), FontDefinitions::default());
+            let mut cache = GalleyCache::default();
+
+            for base_job in shape_cache_jobs() {
+                for job in job_variants(&base_job) {
+                    let measured = cache.layout(
+                        &mut fonts,
+                        pixels_per_point,
+                        job.clone(),
+                        true,
+                        LayoutPurpose::Measure,
+                    );
+                    let painted = cache.layout(
+                        &mut fonts,
+                        pixels_per_point,
+                        job.clone(),
+                        true,
+                        LayoutPurpose::Paint,
+                    );
+                    let uncached = GalleyCache::default().layout(
+                        &mut fonts,
+                        pixels_per_point,
+                        job.clone(),
+                        true,
+                        LayoutPurpose::Paint,
+                    );
+
+                    assert_equal_without_mesh(&measured, &painted, &job);
+                    assert!(
+                        *painted == *uncached,
+                        "text: {:?}, max_width: {}, pixels_per_point: {pixels_per_point}",
+                        job.text,
+                        job.wrap.max_width,
+                    );
+                    // A measurement after the paint gets the painted galley from the cache.
+                    let measured_again = cache.layout(
+                        &mut fonts,
+                        pixels_per_point,
+                        job.clone(),
+                        true,
+                        LayoutPurpose::Measure,
+                    );
+                    assert!(Arc::ptr_eq(&measured_again, &painted));
+                }
+                cache.flush_cache();
+            }
+        }
+    }
+
+    /// MEMBRANE: a paint adds no shape to the cache. A measurement adds the shape one time, for
+    /// all the wrap widths.
+    #[test]
+    fn only_a_measurement_adds_a_shape() {
+        let pixels_per_point = 1.5;
+        let mut fonts = FontsImpl::new(TextOptions::default(), FontDefinitions::default());
+
+        let mut cache = GalleyCache::default();
+        for base_job in shape_cache_jobs() {
+            for job in job_variants(&base_job) {
+                cache.layout(
+                    &mut fonts,
+                    pixels_per_point,
+                    job,
+                    true,
+                    LayoutPurpose::Paint,
+                );
+            }
+        }
+        assert_eq!(cache.shapes.len(), 0);
+
+        for base_job in shape_cache_jobs() {
+            let mut cache = GalleyCache::default();
+            let mut num_shapes = None;
+            for max_width in [f32::INFINITY, 200.0, 80.0, 13.0] {
+                let mut job = base_job.clone();
+                job.wrap.max_width = max_width;
+                cache.layout(
+                    &mut fonts,
+                    pixels_per_point,
+                    job,
+                    true,
+                    LayoutPurpose::Measure,
+                );
+                let num_shapes = *num_shapes.get_or_insert(cache.shapes.len());
+                assert_eq!(cache.shapes.len(), num_shapes, "text: {:?}", base_job.text);
+            }
+        }
+    }
+
+    /// MEMBRANE: a shape that no layout used in a frame leaves the cache at the end of the frame.
+    #[test]
+    fn an_unused_shape_leaves_the_cache() {
+        let mut fonts = FontsImpl::new(TextOptions::default(), FontDefinitions::default());
+        let mut cache = GalleyCache::default();
+        let job = LayoutJob::simple(
+            "Some text".to_owned(),
+            FontId::default(),
+            Color32::WHITE,
+            100.0,
+        );
+
+        cache.layout(&mut fonts, 1.0, job.clone(), true, LayoutPurpose::Measure);
+        assert_eq!(cache.shapes.len(), 1);
+        cache.flush_cache();
+        assert_eq!(
+            cache.shapes.len(),
+            1,
+            "The shape was used in the last frame"
+        );
+
+        let mut job_at_new_width = job;
+        job_at_new_width.wrap.max_width = 50.0;
+        cache.layout(
+            &mut fonts,
+            1.0,
+            job_at_new_width,
+            true,
+            LayoutPurpose::Paint,
+        );
+        cache.flush_cache();
+        assert_eq!(
+            cache.shapes.len(),
+            1,
+            "The paint used the shape in the last frame"
+        );
+
+        cache.flush_cache();
+        assert_eq!(cache.shapes.len(), 0);
     }
 }
