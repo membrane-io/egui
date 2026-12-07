@@ -1004,6 +1004,21 @@ fn install_wheel(runner_ref: &WebRunner, target: &EventTarget) -> Result<(), JsV
             let zoom_factor = (pinch_to_zoom_sensitivity * delta.y).exp();
             egui::Event::Zoom(zoom_factor)
         } else {
+            if unit == egui::MouseWheelUnit::Point && is_trackpad_wheel_event(&event) {
+                // egui smooths a large pixel delta over about 100 ms, because a mouse wheel notch
+                // can move 100 pixels in one event. A trackpad sends a new delta in each frame, so
+                // that smoothing only makes the content move behind the fingers.
+                // egui does not smooth the deltas that follow a `TouchPhase::Start`.
+                // The browser sends no start and no end of a trackpad gesture, so we send a start
+                // before each trackpad event. egui ends the gesture 150 ms after the last event.
+                runner.input.raw.events.push(egui::Event::MouseWheel {
+                    unit,
+                    delta: egui::Vec2::ZERO,
+                    modifiers,
+                    phase: egui::TouchPhase::Start,
+                    source: egui::MouseWheelSource::Unknown,
+                });
+            }
             egui::Event::MouseWheel {
                 unit,
                 delta,
@@ -1027,6 +1042,30 @@ fn install_wheel(runner_ref: &WebRunner, target: &EventTarget) -> Result<(), JsV
             event.prevent_default();
         }
     })
+}
+
+/// Is this pixel wheel event from a trackpad, and not from a mouse wheel?
+///
+/// The browser does not say. Chrome and Safari calculate the old `wheelDeltaY` as
+/// `-3 * deltaY` (an integer) for a trackpad, and as a multiple of 120 for a mouse wheel notch.
+/// When the test is wrong, egui smooths the deltas, as it did before this test existed.
+fn is_trackpad_wheel_event(event: &web_sys::WheelEvent) -> bool {
+    let legacy_delta = |name: &str| {
+        js_sys::Reflect::get(event, &name.into())
+            .ok()
+            .and_then(|value| value.as_f64())
+    };
+    let (Some(legacy_x), Some(legacy_y)) =
+        (legacy_delta("wheelDeltaX"), legacy_delta("wheelDeltaY"))
+    else {
+        return false;
+    };
+    is_trackpad_delta(event.delta_x(), legacy_x) && is_trackpad_delta(event.delta_y(), legacy_y)
+}
+
+/// The browser truncates `-3 * delta` to an integer, so the difference is less than 1.
+fn is_trackpad_delta(delta: f64, legacy_delta: f64) -> bool {
+    (legacy_delta + 3.0 * delta).abs() < 1.0
 }
 
 fn install_gesture(runner_ref: &WebRunner, target: &EventTarget) -> Result<(), JsValue> {

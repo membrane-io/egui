@@ -104,3 +104,62 @@ fn dragging_past_the_top_rubber_bands_and_springs_back() {
     assert_eq!(settled.unclamped_offset(), Vec2::ZERO);
     assert_eq!(settled.velocity(), Vec2::ZERO);
 }
+
+/// Rows added above the viewport of a list that is scrolled to the end, with a
+/// [`ScrollArea::shift_offset`] of their height, must not spring the list back by that height.
+#[test]
+fn a_shift_at_the_end_of_the_content_is_not_an_overscroll() {
+    const ROW_HEIGHT: f32 = 20.0;
+    // The number of rows, the shift of the next frame, and the offset of the next frame.
+    let control = Arc::new(Mutex::new((
+        100_usize,
+        0.0_f32,
+        Some(100.0 * ROW_HEIGHT - 200.0),
+    )));
+    let state = Arc::new(Mutex::new(None));
+    let (control_clone, state_clone) = (Arc::clone(&control), Arc::clone(&state));
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(200.0, 200.0))
+        .with_step_dt(1.0 / 60.0)
+        .build_ui(move |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            let (rows, shift, offset) = {
+                let mut control = control_clone.lock();
+                (control.0, std::mem::take(&mut control.1), control.2.take())
+            };
+            let mut area = ScrollArea::vertical()
+                .auto_shrink(false)
+                .shift_offset(Vec2::new(0.0, shift));
+            if let Some(offset) = offset {
+                area = area.vertical_scroll_offset(offset);
+            }
+            let output = area.show(ui, |ui| {
+                for _ in 0..rows {
+                    ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), ROW_HEIGHT),
+                        egui::Sense::hover(),
+                    );
+                }
+            });
+            *state_clone.lock() = Some(output.state);
+        });
+    harness.run_steps(2);
+    let end = state_of(&state).unclamped_offset().y;
+    assert_eq!(
+        end,
+        100.0 * ROW_HEIGHT - 200.0,
+        "The list starts at the end"
+    );
+
+    let added = 50;
+    *control.lock() = (100 + added, added as f32 * ROW_HEIGHT, None);
+    harness.run_steps(30);
+
+    let after = state_of(&state);
+    assert_eq!(
+        after.unclamped_offset().y,
+        end + added as f32 * ROW_HEIGHT,
+        "The rows that the list showed stay in the viewport"
+    );
+    assert_eq!(after.velocity(), Vec2::ZERO);
+}
