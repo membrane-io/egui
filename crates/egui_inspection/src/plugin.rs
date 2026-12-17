@@ -36,7 +36,9 @@
 //! for as long as the listener runs (the lifetime of the process, for a debug attach).
 
 use core::time::Duration;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
 
 use egui::{ColorImage, Context, FullOutput, RawInput, mutex::Mutex};
 
@@ -44,6 +46,7 @@ use crate::protocol::{EncodedPng, Request, Response};
 
 /// How long [`serve`]'s connection threads wait for the UI thread before giving up. Generous:
 /// an app that is busy, or slow to paint, may take a while to service a request.
+#[cfg(not(target_arch = "wasm32"))]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Per-[`Request`] progress through the frame lifecycle.
