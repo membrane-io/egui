@@ -4547,6 +4547,11 @@ impl Context {
     pub fn disable_accesskit(&self) {
         self.write(|ctx| ctx.is_accesskit_enabled = false);
     }
+
+    /// Is the generation of AccessKit tree updates enabled?
+    pub fn is_accesskit_enabled(&self) -> bool {
+        self.read(|ctx| ctx.is_accesskit_enabled)
+    }
 }
 
 /// ## Image loading
