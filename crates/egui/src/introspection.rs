@@ -151,6 +151,7 @@ impl Widget for &mut epaint::TessellationOptions {
                 round_rects_to_pixels,
                 debug_paint_clip_rects,
                 debug_paint_text_rects,
+                debug_paint_pixels_per_point_mismatch,
                 debug_ignore_clip_rects,
                 bezier_tolerance,
                 epsilon: _,
@@ -204,6 +205,13 @@ impl Widget for &mut epaint::TessellationOptions {
                 ui.checkbox(debug_ignore_clip_rects, "Ignore clip rectangles");
                 ui.checkbox(debug_paint_clip_rects, "Paint clip rectangles");
                 ui.checkbox(debug_paint_text_rects, "Paint text bounds");
+                ui.checkbox(
+                    debug_paint_pixels_per_point_mismatch,
+                    "Mark text with a pixels-per-point mismatch",
+                )
+                .on_hover_text(
+                    "Paints a magenta box around each text that was laid out for a different pixels per point.",
+                );
             });
         })
         .response

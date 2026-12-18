@@ -36,7 +36,9 @@
 //! for as long as the listener runs (the lifetime of the process, for a debug attach).
 
 use core::time::Duration;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
 
 use egui::{ColorImage, Context, FullOutput, RawInput, mutex::Mutex};
 
@@ -44,6 +46,7 @@ use crate::protocol::{EncodedPng, Request, Response};
 
 /// How long [`serve`]'s connection threads wait for the UI thread before giving up. Generous:
 /// an app that is busy, or slow to paint, may take a while to service a request.
+#[cfg(not(target_arch = "wasm32"))]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Per-[`Request`] progress through the frame lifecycle.
@@ -90,6 +93,10 @@ pub struct InspectionPlugin {
 
     /// App label reported in [`Response::Info`].
     label: Option<String>,
+
+    /// True when the plugin turned AccessKit on for a [`Request::GetTree`]. The plugin turns it
+    /// off again only in that case, so a screen reader keeps its tree.
+    owns_accesskit: bool,
 }
 
 impl InspectionPlugin {
@@ -102,6 +109,7 @@ impl InspectionPlugin {
             next_screenshot_id: 0,
             received_screenshots: Default::default(),
             label,
+            owns_accesskit: false,
         }
     }
 
@@ -123,6 +131,13 @@ impl InspectionPlugin {
             reply: Some(Box::new(on_reply)),
             phase: Phase::New,
         });
+    }
+
+    /// Is a [`Request::GetTree`] in flight?
+    fn wants_tree(&self) -> bool {
+        self.in_flight
+            .iter()
+            .any(|item| matches!(item.req, Request::GetTree))
     }
 
     /// While requests are still in flight, keep the UI loop spinning — reactive apps would
@@ -157,11 +172,6 @@ fn request_frame(ctx: &Context) {
 impl egui::Plugin for InspectionPlugin {
     fn debug_name(&self) -> &'static str {
         "egui_inspection"
-    }
-
-    fn setup(&mut self, ctx: &Context) {
-        // The inspector describes the UI via the AccessKit tree.
-        ctx.enable_accesskit();
     }
 
     fn input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
@@ -266,6 +276,14 @@ impl egui::Plugin for InspectionPlugin {
         });
         self.next_screenshot_id = next_id;
 
+        // The inspector describes the UI via the AccessKit tree. egui builds the whole tree in
+        // each pass while AccessKit is on, so the plugin turns it on only for a pass that has a
+        // `GetTree` to answer. `input_hook` runs before the pass reads the flag.
+        if self.wants_tree() && !ctx.is_accesskit_enabled() {
+            ctx.enable_accesskit();
+            self.owns_accesskit = true;
+        }
+
         self.maybe_repaint(ctx);
     }
 
@@ -322,6 +340,11 @@ impl egui::Plugin for InspectionPlugin {
                 }
                 _ => true,
             });
+
+        if self.owns_accesskit && !self.wants_tree() {
+            ctx.disable_accesskit();
+            self.owns_accesskit = false;
+        }
 
         self.maybe_repaint(ctx);
     }
@@ -493,6 +516,48 @@ mod tests {
             wants_paint(&pass(&ctx)),
             "A screenshot of a hidden window needs the pass that paints it"
         );
+    }
+
+    #[test]
+    fn a_tree_request_turns_accesskit_on_for_its_pass_only() {
+        let ctx = Context::default();
+        ctx.add_plugin(InspectionPlugin::new(None));
+        pass(&ctx);
+        assert!(!ctx.is_accesskit_enabled(), "An idle app builds no tree");
+
+        let tree = Arc::new(Mutex::new(None));
+        let reply = Arc::clone(&tree);
+        ctx.with_plugin::<InspectionPlugin, _>(|p| {
+            p.submit(Request::GetTree, move |response| {
+                *reply.lock() = Some(response);
+            });
+        })
+        .expect("the plugin is registered");
+        pass(&ctx);
+        assert!(
+            matches!(
+                *tree.lock(),
+                Some(Response::Tree {
+                    accesskit: Some(_),
+                    ..
+                })
+            ),
+            "The pass of the request builds the tree"
+        );
+        assert!(
+            !ctx.is_accesskit_enabled(),
+            "The plugin turns AccessKit off after the reply"
+        );
+    }
+
+    #[test]
+    fn a_tree_request_keeps_accesskit_that_another_owner_turned_on() {
+        let ctx = Context::default();
+        ctx.add_plugin(InspectionPlugin::new(None));
+        ctx.enable_accesskit();
+        submit(&ctx, Request::GetTree);
+        pass(&ctx);
+        assert!(ctx.is_accesskit_enabled());
     }
 
     #[test]
