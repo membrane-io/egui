@@ -29,6 +29,10 @@ rustdoc-args = ["--generate-link-to-definition"]
 [features]
 default = []
 
+## Count the fragments of each pixel in the stencil buffer, and paint the counts as a heatmap.
+## See `Painter::request_overdraw`. The integration must create the framebuffer with a stencil buffer.
+overdraw = []
+
 ## For the `winit` integration:
 ## enable cut/copy/paste to os clipboard.
 ##

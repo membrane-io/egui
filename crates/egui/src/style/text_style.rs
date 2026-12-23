@@ -286,6 +286,7 @@ pub fn font_tweak_ui(ui: &mut Ui, tweak: &mut FontTweak, axes: &[FontVariationAx
                 thin_space_width,
                 tab_size,
                 subpixel_binning,
+                bold,
             } = tweak;
 
             ui.label("Scale");
@@ -369,6 +370,11 @@ pub fn font_tweak_ui(ui: &mut Ui, tweak: &mut FontTweak, axes: &[FontVariationAx
                 ui.radio_value(subpixel_binning, Some(false), "off");
                 ui.radio_value(subpixel_binning, None, "default");
             });
+            ui.end_row();
+
+            ui.label("bold")
+                .on_hover_text("Use TextOptions::bold_color_transfer_function for this face.");
+            ui.checkbox(bold, "");
             ui.end_row();
 
             ui.label("thin_space_width");

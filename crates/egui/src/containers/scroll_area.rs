@@ -875,6 +875,11 @@ impl ScrollArea {
         state.offset.y = offset_y.unwrap_or(state.offset.y);
         if offset_shift != Vec2::ZERO {
             state.offset += offset_shift;
+            // The physics of this pass reads the bounds from the previous pass. The content before
+            // the viewport changed by `offset_shift`, so the end of the content moved by the same
+            // distance. Without this move, a shift near the end is an overscroll, and the rubber
+            // band pulls the offset back.
+            state.max_offset += offset_shift;
             for d in 0..2 {
                 if let Some(target) = &mut state.offset_target[d] {
                     target.target_offset += offset_shift[d];

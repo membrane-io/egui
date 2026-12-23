@@ -72,7 +72,9 @@ pub(super) struct Paragraph {
     /// In case of an empty paragraph ("\n"), use this as height.
     pub empty_paragraph_height: f32,
 
-    /// Where the rows that the paragraph wraps onto start, in points.
+    /// Where the rows that the paragraph wraps onto start, in points, on the pixel grid.
+    /// The glyphs of a row are on the pixel grid relative to the row, so a row at a fraction of a
+    /// pixel blurs each glyph.
     ///
     /// See [`LayoutSection::wrap_indent`].
     pub wrap_indent: f32,
@@ -574,11 +576,12 @@ fn layout_section(
         .line_height
         .unwrap_or(font_metrics.row_height);
     let extra_letter_spacing = section.format.extra_letter_spacing;
+    let wrap_indent = PointScale::new(pixels_per_point).round_to_pixel(*wrap_indent);
 
     let mut paragraph = out_paragraphs.last_mut().unwrap();
     if paragraph.glyphs.is_empty() {
         paragraph.empty_paragraph_height = line_height;
-        paragraph.wrap_indent = *wrap_indent;
+        paragraph.wrap_indent = wrap_indent;
     }
     paragraph.cursor_x_px +=
         (leading_space + format.background_margin.left as f32) * pixels_per_point;
@@ -602,7 +605,7 @@ fn layout_section(
         if 0 < seg_idx {
             paragraph = out_paragraphs.push_mut(Paragraph::from_section_index(section_index));
             paragraph.empty_paragraph_height = line_height;
-            paragraph.wrap_indent = *wrap_indent;
+            paragraph.wrap_indent = wrap_indent;
             ctx.is_first_glyph_in_section = true;
         }
 
@@ -767,7 +770,13 @@ fn rows_from_paragraphs(
                     ends_with_newline: !is_last_paragraph,
                 });
             } else {
-                line_break(&paragraph, job, &mut rows, elided);
+                line_break(
+                    PointScale::new(pixels_per_point),
+                    &paragraph,
+                    job,
+                    &mut rows,
+                    elided,
+                );
                 let placed_row = rows.last_mut().unwrap();
                 placed_row.ends_with_newline = !is_last_paragraph;
             }
@@ -778,6 +787,7 @@ fn rows_from_paragraphs(
 }
 
 fn line_break(
+    point_scale: PointScale,
     paragraph: &Paragraph,
     job: &LayoutJob,
     out_rows: &mut Vec<PlacedRow>,
@@ -859,7 +869,7 @@ fn line_break(
                 row_start_idx = last_kept_index + 1;
                 // MEMBRANE: a wrapped row that starts a section keeps the leading space of the section.
                 row_start_x = paragraph.glyphs[row_start_idx].pos.x
-                    - section_leading_space(job, &paragraph.glyphs, row_start_idx);
+                    - section_leading_space(point_scale, job, &paragraph.glyphs, row_start_idx);
                 row_break_candidates.forget_before_idx(row_start_idx);
                 // `row_start_x` now includes the indentation, so later rows must not add it again:
                 first_row_indentation = 0.0;
@@ -909,14 +919,19 @@ fn line_break(
 /// first glyph of its section. A wrapped row that starts with this glyph keeps the space, because
 /// that row is the first row of the section. A negative space moves a section back over the text
 /// before it, and a row start has no text before it, so the row keeps no negative space.
-fn section_leading_space(job: &LayoutJob, glyphs: &[Glyph], index: usize) -> f32 {
+/// The space is on the pixel grid, because the glyphs of the row are at this offset from the row.
+fn section_leading_space(
+    point_scale: PointScale,
+    job: &LayoutJob,
+    glyphs: &[Glyph],
+    index: usize,
+) -> f32 {
     let glyph = &glyphs[index];
     if index > 0 && glyphs[index - 1].section_index == glyph.section_index {
         return 0.0;
     }
-    job.sections[glyph.section_index as usize]
-        .leading_space
-        .max(0.0)
+    let leading_space = job.sections[glyph.section_index as usize].leading_space;
+    point_scale.round_to_pixel(leading_space.max(0.0))
 }
 
 /// Trims the last glyphs in the row and replaces it with an overflow character (e.g. `…`).
@@ -1899,6 +1914,35 @@ mod tests {
         assert_eq!(galley.rows[second_paragraph + 1].pos.x, 24.0);
     }
 
+    /// A list marker is a glyph, so the indent of the item text is a fraction of a pixel.
+    #[test]
+    fn wrap_indent_keeps_the_glyphs_of_a_wrapped_row_on_the_pixel_grid() {
+        let pixels_per_point = 2.0;
+        let mut fonts = Fonts::new(TextOptions::default(), FontDefinitions::default());
+        let mut job = LayoutJob::single_section(
+            "- one two three four five six seven".to_owned(),
+            TextFormat::simple(FontId::proportional(14.0), Color32::WHITE),
+        );
+        job.sections[0].wrap_indent = 12.3;
+        job.wrap.max_width = 100.0;
+        let galley = fonts
+            .with_pixels_per_point(pixels_per_point)
+            .layout_job(job);
+
+        assert!(3 <= galley.rows.len(), "{} rows", galley.rows.len());
+        for row in &galley.rows {
+            for glyph in &row.glyphs {
+                let x_px = (row.pos.x + glyph.pos.x) * pixels_per_point;
+                assert_eq!(
+                    x_px,
+                    x_px.round(),
+                    "{:?} is at x = {x_px} pixels",
+                    glyph.chr
+                );
+            }
+        }
+    }
+
     #[test]
     fn wrap_indent_does_nothing_to_a_row_that_fits() {
         let galley = layout_with_wrap_indents(&[("- one", 12.0)], 100.0);
@@ -2567,6 +2611,28 @@ mod tests {
         let galley = layout(&mut fonts, pixels_per_point, layout_job.into());
         assert!(galley.rows[1].text().starts_with("bbbb"));
         assert_eq!(galley.rows[1].pos.x + galley.rows[1].glyphs[0].pos.x, 30.0);
+    }
+
+    #[test]
+    fn test_wrapped_section_keeps_its_glyphs_on_the_pixel_grid() {
+        let pixels_per_point = 2.0;
+        let mut fonts = FontsImpl::new(TextOptions::default(), FontDefinitions::default());
+        let mut layout_job = LayoutJob::default();
+        layout_job.append("aaaa aaaa ", 0.0, TextFormat::default());
+        layout_job.append("bbbb", 20.3, TextFormat::default());
+        layout_job.wrap.max_width = 70.0;
+        let galley = layout(&mut fonts, pixels_per_point, layout_job.into());
+        let row = &galley.rows[1];
+        assert!(row.text().starts_with("bbbb"));
+        for glyph in &row.glyphs {
+            let x_px = (row.pos.x + glyph.pos.x) * pixels_per_point;
+            assert_eq!(
+                x_px,
+                x_px.round(),
+                "{:?} is at x = {x_px} pixels",
+                glyph.chr
+            );
+        }
     }
 
     #[test]

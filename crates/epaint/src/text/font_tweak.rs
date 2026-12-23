@@ -72,6 +72,14 @@ pub struct FontTweak {
     /// `None` means use the global setting in [`TextOptions::subpixel_binning`](crate::text::TextOptions::subpixel_binning).
     pub subpixel_binning: Option<bool>,
 
+    /// MEMBRANE: render the glyphs of this face with
+    /// [`TextOptions::bold_color_transfer_function`](crate::text::TextOptions::bold_color_transfer_function).
+    ///
+    /// A bold face covers more of each pixel than a light face, so it can need a different transfer function.
+    ///
+    /// Default: `false`.
+    pub bold: bool,
+
     /// Override the font's default variation coordinates for its axes ("wght", etc.).
     ///
     /// The coordinates of a [`TextFormat`](crate::text::TextFormat) take precedence over these.
@@ -107,6 +115,7 @@ impl Default for FontTweak {
             hinting: None,
             hinting_target: HintingTarget::default(),
             subpixel_binning: None,
+            bold: false,
             coords: VariationCoords::default(),
             thin_space_width: 0.5,
             tab_size: 4.0,

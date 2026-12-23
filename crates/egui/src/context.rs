@@ -5328,7 +5328,11 @@ fn flatten_labelled_by(nodes: &mut [(accesskit::NodeId, accesskit::Node)]) {
 const DISPLAY_SCALE_STEPS_PER_OCTAVE: f32 = 8.0;
 
 /// MEMBRANE: the range of scales that [`quantize_display_scale`] accepts, as a factor of 1.0.
-const DISPLAY_SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.25..=2.0;
+///
+/// A board preview in gaze shows a board at a scale of about 0.2, and a nested preview at a smaller
+/// scale. Below the start of the range, the text lays out for the start value and paints smaller,
+/// and the tessellator reports a pixels-per-point mismatch.
+const DISPLAY_SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.0625..=2.0;
 
 /// MEMBRANE: a scale this close to 1.0 keeps the glyphs of the unscaled text.
 const DISPLAY_SCALE_EPSILON: f32 = 0.02;
@@ -5930,7 +5934,7 @@ mod test {
 
     #[test]
     fn quantize_clamps_the_range() {
-        assert!((quantize_display_scale(0.01) - 0.25).abs() < 1e-5);
+        assert!((quantize_display_scale(0.01) - 0.0625).abs() < 1e-5);
         assert!((quantize_display_scale(9.0) - 2.0).abs() < 1e-5);
     }
 
@@ -5943,7 +5947,7 @@ mod test {
 
     #[test]
     fn quantize_stays_within_five_percent() {
-        let mut scale = 0.25;
+        let mut scale = 0.0625;
         while scale <= 2.0 {
             let error = (quantize_display_scale(scale) / scale - 1.0).abs();
             assert!(

@@ -719,6 +719,10 @@ pub struct TessellationOptions {
     /// Output the text-containing rectangles.
     pub debug_paint_text_rects: bool,
 
+    /// MEMBRANE: paint a magenta box around each text that has the pixels-per-point mismatch of
+    /// [`Tessellator::tessellate_text`]. The warning in the log names only the first such text.
+    pub debug_paint_pixels_per_point_mismatch: bool,
+
     /// If true, no clipping will be done.
     pub debug_ignore_clip_rects: bool,
 
@@ -749,6 +753,7 @@ impl Default for TessellationOptions {
             round_line_segments_to_pixels: true,
             round_rects_to_pixels: true,
             debug_paint_text_rects: false,
+            debug_paint_pixels_per_point_mismatch: false,
             debug_paint_clip_rects: false,
             debug_ignore_clip_rects: false,
             bezier_tolerance: 0.1,
@@ -2589,16 +2594,29 @@ impl Tessellator {
         // MEMBRANE: a relative tolerance, and one report for each call to `tessellate_shapes`.
         // A layer that a transform scales rounds its layout pixels per point to a small set of
         // values, so a few percent of difference is by design. See `TextShape::transform`.
-        if !self.reported_pixels_per_point_mismatch
-            && (galley.pixels_per_point - self.pixels_per_point).abs() > 0.1 * self.pixels_per_point
-        {
+        let pixels_per_point_mismatch =
+            (galley.pixels_per_point - self.pixels_per_point).abs() > 0.1 * self.pixels_per_point;
+        if pixels_per_point_mismatch && !self.reported_pixels_per_point_mismatch {
             self.reported_pixels_per_point_mismatch = true;
+            let text: String = galley.job.text.chars().take(40).collect();
             log::warn!(
-                "epaint: WARNING: the text was laid out for {} pixels per point and is painted at {}. \
+                "epaint: WARNING: the text {text:?} was laid out for {} pixels per point and is painted at {}. \
                  Recreate the text shapes when pixels_per_point changes, or scope the layout value \
-                 to the scale of the layer.",
+                 to the scale of the layer. Set `TessellationOptions::debug_paint_pixels_per_point_mismatch` \
+                 to mark each text with this problem.",
                 galley.pixels_per_point,
                 self.pixels_per_point
+            );
+        }
+        if pixels_per_point_mismatch && self.options.debug_paint_pixels_per_point_mismatch {
+            let mut rect = galley.rect;
+            if *angle != 0.0 {
+                rect = rect.rotate_bb(Rot2::from_angle(*angle));
+            }
+            rect = rect.translate(galley_pos.to_vec2());
+            self.tessellate_rect(
+                &RectShape::stroke(rect, 0.0, (1.0, Color32::MAGENTA), StrokeKind::Outside),
+                out,
             );
         }
 

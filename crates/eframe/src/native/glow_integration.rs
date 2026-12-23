@@ -1227,7 +1227,11 @@ impl GlutinWindowContext {
         let config_template_builder = glutin::config::ConfigTemplateBuilder::new()
             .prefer_hardware_accelerated(hardware_acceleration)
             .with_depth_size(native_options.depth_buffer)
-            .with_stencil_size(native_options.stencil_buffer)
+            .with_stencil_size(if cfg!(feature = "overdraw") {
+                native_options.stencil_buffer.max(8)
+            } else {
+                native_options.stencil_buffer
+            })
             .with_transparency(native_options.viewport.transparent.unwrap_or(false));
         // we don't know if multi sampling option is set. so, check if its more than 0.
         let config_template_builder = if native_options.multisampling > 0 {
