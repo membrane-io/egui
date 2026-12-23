@@ -142,8 +142,7 @@ fn init_glow_context_from_canvas(
 fn init_webgl1(
     canvas: &HtmlCanvasElement,
 ) -> Option<(glow::Context, &'static str, RawWebGlContext)> {
-    let gl1_ctx = canvas
-        .get_context("webgl")
+    let gl1_ctx = get_context(canvas, "webgl")
         .expect("Failed to query about WebGL2 context");
 
     let gl1_ctx = gl1_ctx?;
@@ -168,9 +167,7 @@ fn init_webgl1(
 fn init_webgl2(
     canvas: &HtmlCanvasElement,
 ) -> Option<(glow::Context, &'static str, RawWebGlContext)> {
-    let gl2_ctx = canvas
-        .get_context("webgl2")
-        .expect("Failed to query about WebGL2 context");
+    let gl2_ctx = get_context(canvas, "webgl2").expect("Failed to query about WebGL2 context");
 
     let gl2_ctx = gl2_ctx?;
     log::debug!("WebGL2 selected.");
@@ -182,6 +179,23 @@ fn init_webgl2(
     let shader_prefix = "";
 
     Some((gl, shader_prefix, RawWebGlContext::WebGl2(gl2_ctx)))
+}
+
+/// Creates the context. With the `overdraw` feature, the context has a stencil buffer.
+fn get_context(
+    canvas: &HtmlCanvasElement,
+    kind: &str,
+) -> Result<Option<js_sys::Object>, wasm_bindgen::JsValue> {
+    #[cfg(feature = "overdraw")]
+    {
+        let options = js_sys::Object::new();
+        js_sys::Reflect::set(&options, &"stencil".into(), &true.into())?;
+        canvas.get_context_with_context_options(kind, &options)
+    }
+    #[cfg(not(feature = "overdraw"))]
+    {
+        canvas.get_context(kind)
+    }
 }
 
 fn webgl1_requires_brightening(gl: &web_sys::WebGlRenderingContext) -> bool {

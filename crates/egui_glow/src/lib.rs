@@ -13,6 +13,8 @@
 pub mod painter;
 pub use glow;
 pub use painter::{CallbackFn, Painter, PainterError, PoppedTarget, RenderTargetCallbackFn};
+#[cfg(feature = "overdraw")]
+pub use painter::{HEATMAP_COLORS, OverdrawRequest, OverdrawStats};
 mod misc_util;
 mod shader_version;
 mod vao;

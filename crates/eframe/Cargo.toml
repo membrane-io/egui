@@ -70,6 +70,10 @@ experimental = ["egui/experimental"]
 ## and `WebOptions::renderer`.
 glow = ["dep:egui_glow", "dep:glow", "dep:glutin-winit", "dep:glutin"]
 
+## Create the framebuffer with a stencil buffer, and enable the overdraw heatmap of `egui_glow`.
+## Enable it only in a debug build: the stencil buffer uses GPU memory in each frame.
+overdraw = ["glow", "egui_glow/overdraw"]
+
 ## Enable saving app state to disk.
 persistence = ["egui-winit/serde", "egui/persistence", "ron", "serde"]
 

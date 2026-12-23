@@ -22,6 +22,12 @@ use crate::vao;
 /// Re-exported [`glow::Context`].
 pub use glow::Context;
 
+#[cfg(feature = "overdraw")]
+#[path = "overdraw.rs"]
+mod overdraw;
+#[cfg(feature = "overdraw")]
+pub use overdraw::{HEATMAP_COLORS, OverdrawRequest, OverdrawStats};
+
 const VERT_SRC: &str = include_str!("shader/vertex.glsl");
 const FRAG_SRC: &str = include_str!("shader/fragment.glsl");
 
@@ -110,6 +116,11 @@ pub struct Painter {
     root_framebuffer: Mutex<Option<glow::Framebuffer>>,
     #[cfg(target_arch = "wasm32")]
     root_external_framebuffer: Mutex<Option<web_sys::WebGlFramebuffer>>,
+
+    #[cfg(feature = "overdraw")]
+    shader_version: ShaderVersion,
+    #[cfg(feature = "overdraw")]
+    overdraw: overdraw::OverdrawState,
 
     /// Used to make sure we are destroyed correctly.
     destroyed: bool,
@@ -492,6 +503,15 @@ impl Painter {
 
             crate::check_for_gl_error_even_in_release!(&gl, "after Painter::new");
 
+            #[cfg(feature = "overdraw")]
+            let overdraw = {
+                let bits = overdraw::stencil_bits(&gl);
+                // Clear an error of the query, so that a later check does not report it.
+                let _ = gl.get_error();
+                log::debug!("Overdraw: the framebuffer has {bits} stencil bits.");
+                overdraw::OverdrawState::new(bits)
+            };
+
             Ok(Self {
                 gl,
                 max_texture_side,
@@ -510,6 +530,10 @@ impl Painter {
                 textures_to_destroy: Vec::new(),
                 render_targets: Mutex::new(Vec::new()),
                 root_framebuffer: Mutex::new(None),
+                #[cfg(feature = "overdraw")]
+                shader_version,
+                #[cfg(feature = "overdraw")]
+                overdraw,
                 #[cfg(target_arch = "wasm32")]
                 root_external_framebuffer: Mutex::new(None),
                 destroyed: false,
@@ -928,6 +952,8 @@ impl Painter {
         if let Ok(mut root) = self.root_framebuffer.lock() {
             *root = root_framebuffer;
         }
+        #[cfg(feature = "overdraw")]
+        let overdraw_request = unsafe { self.begin_overdraw() };
         unsafe { self.prepare_painting(screen_size_px, pixels_per_point) };
 
         for egui::ClippedPrimitive {
@@ -1008,6 +1034,11 @@ impl Painter {
             unsafe {
                 parent_state.restore(self);
             }
+        }
+
+        #[cfg(feature = "overdraw")]
+        unsafe {
+            self.end_overdraw(screen_size_px, overdraw_request);
         }
 
         unsafe {
@@ -1249,6 +1280,8 @@ impl Painter {
     unsafe fn destroy_gl(&self) {
         unsafe {
             self.gl.delete_program(self.program);
+            #[cfg(feature = "overdraw")]
+            self.overdraw.destroy(&self.gl);
             #[expect(clippy::iter_over_hash_type)]
             for tex in self.textures.values() {
                 self.gl.delete_texture(*tex);
