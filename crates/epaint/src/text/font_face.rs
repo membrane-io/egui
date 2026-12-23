@@ -10,7 +10,7 @@ use skrifa::{GlyphId, MetadataProvider as _};
 use vello_cpu::{color, kurbo};
 
 use crate::{
-    ColorImage, TextOptions,
+    ColorImage, FontColorTransferFunction, TextOptions,
     text::{
         FontHinting, FontTweak, GlyphBitmap, VariationCoords,
         font_data::Blob,
@@ -117,6 +117,14 @@ fn font_hinting(tweak: &FontTweak, options: &TextOptions) -> FontHinting {
     } else {
         FontHinting::Off
     })
+}
+
+/// MEMBRANE: the transfer function of a face. See [`FontTweak::bold`].
+fn color_transfer_function(tweak: &FontTweak, options: &TextOptions) -> FontColorTransferFunction {
+    match options.bold_color_transfer_function {
+        Some(bold) if tweak.bold => bold,
+        _ => options.color_transfer_function,
+    }
 }
 
 self_cell! {
@@ -398,6 +406,7 @@ pub struct FontFace {
     font: FontCell,
     tweak: FontTweak,
     subpixel_binning: bool,
+    color_transfer_function: FontColorTransferFunction,
 
     /// The font as seen by `harfrust`, which caches its parsed GSUB/GPOS tables.
     shaper_font: harfrust::Font,
@@ -468,29 +477,33 @@ impl FontFace {
         })?;
 
         let subpixel_binning = tweak.subpixel_binning.unwrap_or(options.subpixel_binning);
+        let color_transfer_function = color_transfer_function(&tweak, &options);
 
         Ok(Self {
             name,
             font,
             tweak,
             subpixel_binning,
+            color_transfer_function,
             shaper_font,
             glyph_id_cache: Default::default(),
             advance_width_cache: Default::default(),
         })
     }
 
-    /// Apply new [`TextOptions`]: hinting on/off and sub-pixel binning.
+    /// Apply new [`TextOptions`]: hinting on/off, sub-pixel binning and the transfer function.
     ///
-    /// Anything cached about glyph ids and advances stays valid, since neither affects them.
+    /// Anything cached about glyph ids and advances stays valid, since none of them affects them.
     pub(crate) fn set_options(&mut self, options: TextOptions) {
         let Self {
             font,
             tweak,
             subpixel_binning,
+            color_transfer_function: transfer,
             ..
         } = self;
         *subpixel_binning = tweak.subpixel_binning.unwrap_or(options.subpixel_binning);
+        *transfer = color_transfer_function(tweak, &options);
         let hinting = font_hinting(tweak, &options);
         font.with_dependent_mut(|_, font_data| {
             font_data.hinter = Hinter::new(&font_data.outline_glyphs, hinting);
@@ -687,6 +700,12 @@ impl FontFace {
     #[inline]
     pub(crate) fn subpixel_binning(&self) -> bool {
         self.subpixel_binning
+    }
+
+    /// MEMBRANE: how to convert the coverage of a glyph of this face to a color in the atlas.
+    #[inline]
+    pub(crate) fn color_transfer_function(&self) -> FontColorTransferFunction {
+        self.color_transfer_function
     }
 
     /// Will this glyph be rendered as a color bitmap or `COLR` glyph, e.g. a color emoji?

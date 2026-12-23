@@ -50,6 +50,11 @@ pub struct TextOptions {
     /// Controls how to convert glyph colors when writing to the font atlas.
     pub color_transfer_function: crate::FontColorTransferFunction,
 
+    /// MEMBRANE: the transfer function for each font face that sets [`FontTweak::bold`].
+    ///
+    /// `None` means use [`Self::color_transfer_function`].
+    pub bold_color_transfer_function: Option<crate::FontColorTransferFunction>,
+
     /// Whether to enable font hinting
     ///
     /// (round some font coordinates to pixels for sharper text).
@@ -77,6 +82,7 @@ impl Default for TextOptions {
         Self {
             max_texture_side: 2048, // Small but portable
             color_transfer_function: crate::FontColorTransferFunction::default(),
+            bold_color_transfer_function: None,
             font_hinting: true,
             subpixel_binning: true,
         }

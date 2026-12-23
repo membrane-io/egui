@@ -304,7 +304,8 @@ impl GlyphAtlas {
         let allocation = *outline_glyphs.entry(key).or_insert_with(|| {
             face.rasterize_glyph(metrics, glyph_id, bin)
                 .and_then(|bitmap| {
-                    let transfer = Self::transfer_function(atlas, bitmap.is_color);
+                    let transfer =
+                        Self::transfer_function(face.color_transfer_function(), bitmap.is_color);
                     let mut uv_rect =
                         Self::allocate_bitmap(atlas, &bitmap, metrics.pixels_per_point, transfer)?;
                     uv_rect.offset.y += metrics.y_offset_in_points;
@@ -352,7 +353,8 @@ impl GlyphAtlas {
             .find_map(|rasterizer| (rasterizer.rasterize)(&request))
             .and_then(|RasterizedGlyph { bitmap, advance_px }| {
                 let is_color = bitmap.is_color;
-                let transfer = Self::transfer_function(&self.atlas, is_color);
+                let transfer =
+                    Self::transfer_function(self.atlas.options().color_transfer_function, is_color);
                 let uv_rect =
                     Self::allocate_bitmap(&mut self.atlas, &bitmap, pixels_per_point, transfer)?;
                 Some(RasterGlyphAllocation {
@@ -366,11 +368,14 @@ impl GlyphAtlas {
 
     /// The transfer function assumes white coverage glyphs and discards color,
     /// so color glyphs (e.g. emoji) must skip it.
-    fn transfer_function(atlas: &TextureAtlas, is_color: bool) -> FontColorTransferFunction {
+    fn transfer_function(
+        transfer: FontColorTransferFunction,
+        is_color: bool,
+    ) -> FontColorTransferFunction {
         if is_color {
             FontColorTransferFunction::Off
         } else {
-            atlas.options().color_transfer_function
+            transfer
         }
     }
 

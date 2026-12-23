@@ -627,6 +627,7 @@ impl Visuals {
             let TextOptions {
                 max_texture_side: _,
                 color_transfer_function,
+                bold_color_transfer_function: _,
                 font_hinting,
                 subpixel_binning,
             } = text_options;
