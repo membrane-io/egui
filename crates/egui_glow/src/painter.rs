@@ -150,6 +150,9 @@ pub struct PoppedTarget {
 
 #[derive(Clone, Copy)]
 struct GlState {
+    /// False when [`Self::capture`] read only the framebuffer. [`Self::restore`] then binds only
+    /// the framebuffer, and the caller must call `prepare_painting`.
+    queried: bool,
     framebuffer: Option<glow::Framebuffer>,
     viewport: [i32; 4],
     scissor_box: [i32; 4],
@@ -181,6 +184,12 @@ impl GlState {
     ) -> Self {
         let mut viewport = [0; 4];
         let mut scissor_box = [0; 4];
+        // On the web backend, [`Painter::pop_render_target`] always calls `prepare_painting`,
+        // which sets each value that the query reads. Each `getParameter` call makes the CPU wait
+        // for the GPU process, so the web backend reads only the framebuffer.
+        if cfg!(target_arch = "wasm32") {
+            return Self::unqueried(framebuffer);
+        }
         unsafe {
             gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
             gl.get_parameter_i32_slice(glow::SCISSOR_BOX, &mut scissor_box);
@@ -200,6 +209,7 @@ impl GlState {
             let (program, vertex_array, array_buffer, element_array_buffer, texture_2d) =
                 (None, None, None, None, None);
             Self {
+                queried: true,
                 framebuffer,
                 viewport,
                 scissor_box,
@@ -226,8 +236,41 @@ impl GlState {
         }
     }
 
+    /// A state that holds only the framebuffer. The other values are the values that
+    /// `prepare_painting` sets.
+    fn unqueried(framebuffer: Option<glow::Framebuffer>) -> Self {
+        Self {
+            queried: false,
+            framebuffer,
+            viewport: [0; 4],
+            scissor_box: [0; 4],
+            scissor_enabled: true,
+            program: None,
+            vertex_array: None,
+            array_buffer: None,
+            element_array_buffer: None,
+            blend_enabled: true,
+            blend_equation_rgb: glow::FUNC_ADD,
+            blend_equation_alpha: glow::FUNC_ADD,
+            blend_src_rgb: glow::ONE,
+            blend_dst_rgb: glow::ONE_MINUS_SRC_ALPHA,
+            blend_src_alpha: glow::ONE_MINUS_DST_ALPHA,
+            blend_dst_alpha: glow::ONE,
+            depth_test_enabled: false,
+            cull_face_enabled: false,
+            color_mask: [true; 4],
+            active_texture: glow::TEXTURE0,
+            texture_2d: None,
+            framebuffer_srgb_enabled: false,
+        }
+    }
+
     unsafe fn restore(self, painter: &Painter) {
         let gl = &painter.gl;
+        if !self.queried {
+            unsafe { painter.bind_framebuffer(self.framebuffer) };
+            return;
+        }
         unsafe {
             painter.bind_framebuffer(self.framebuffer);
             gl.viewport(
@@ -688,6 +731,31 @@ impl Painter {
         mesh.add_rect_with_uv(rect, flipped_uv, tint);
         self.paint_mesh_with_texture(&mesh, texture);
         true
+    }
+
+    /// Paint `texture` over the rect of a [`RenderTargetCallbackFn`], inside the clip of that
+    /// callback. `info` is the info that the painter gives to the callback.
+    ///
+    /// `uv` selects the part of the texture. A render target texture has its origin at the bottom
+    /// left, so `Rect { min: pos2(0.0, 1.0), max: pos2(1.0, 0.0) }` shows it upright. `tint` is a
+    /// premultiplied color that multiplies the texture. The painter state stays the state of
+    /// egui, so the callback can return `false`.
+    pub fn paint_texture_in_callback(
+        &self,
+        info: &PaintCallbackInfo,
+        texture: glow::Texture,
+        uv: Rect,
+        tint: Color32,
+    ) {
+        let rect = self.callback_rect_to_global(info.viewport);
+        let clip_rect = self.callback_rect_to_global(info.clip_rect);
+        self.set_clip_rect(info.screen_size_px, info.pixels_per_point, clip_rect);
+        unsafe {
+            self.gl.active_texture(glow::TEXTURE0);
+        }
+        let mut mesh = Mesh::with_texture(TextureId::User(u64::MAX));
+        mesh.add_rect_with_uv(rect, uv, tint);
+        self.paint_mesh_with_texture(&mesh, texture);
     }
 
     unsafe fn prepare_painting(
